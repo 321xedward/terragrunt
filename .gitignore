@@ -1,0 +1,15 @@
+.terragrunt-stack/
+.terragrunt-cache/
+terragrunt.rendered.*
+
+.terraform/
+*.tfplan
+*.tfstate*
+crash.log
+crash.*.log
+
+.tg-out/
+
+.DS_Store
+.env
+*.pem

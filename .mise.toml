@@ -1,0 +1,5 @@
+min_version = "2026.12.6"
+
+[tools]
+terraform  = "1.17.3"
+terragrunt = "1.2.4"
