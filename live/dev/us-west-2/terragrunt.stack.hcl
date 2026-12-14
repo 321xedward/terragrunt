@@ -10,7 +10,15 @@ locals {
   vpc_cidr = "10.${local.env_vars.locals.cidr_digit}${local.region_vars.locals.cidr_offset}.0.0/16"
 
   units_source = "git::https://github.com/321xedward/terragrunt.git//units"
-  units_ref    = "units/v1.0.0"
+  units_ref    = "units/v1.1.0"
+
+  # PLACEHOLDER: reemplazar cuando exista la imagen real.
+  app_image = "public.ecr.aws/PLACEHOLDER/REPLACE-ME:0.0.0"
+
+  # Vacío hasta que exista el task execution role; sin él, la tarea no envía logs.
+  task_execution_role_arn = ""
+
+  app_port = 8080
 }
 
 unit "vpc" {
@@ -36,7 +44,7 @@ unit "sg_tiers" {
   values = {
     name_prefix = local.name_prefix
     vpc_path    = "../vpc"
-    app_port    = 8080
+    app_port    = local.app_port
     db_port     = 5432
   }
 }
@@ -48,5 +56,43 @@ unit "ecs_cluster" {
 
   values = {
     name = "${local.name_prefix}-ecs"
+  }
+}
+
+unit "alb" {
+  source                  = "${local.units_source}/alb?ref=${local.units_ref}"
+  path                    = "alb"
+  no_dot_terragrunt_stack = true
+
+  values = {
+    name              = "${local.name_prefix}-alb"
+    target_group_name = "${local.name_prefix}-hola"
+    app_port          = local.app_port
+    vpc_path          = "../vpc"
+    sg_tiers_path     = "../sg-tiers"
+  }
+}
+
+unit "ecs_service" {
+  source                  = "${local.units_source}/ecs-service?ref=${local.units_ref}"
+  path                    = "ecs-service"
+  no_dot_terragrunt_stack = true
+
+  values = {
+    name                    = "${local.name_prefix}-hola"
+    app_image               = local.app_image
+    app_port                = local.app_port
+    task_execution_role_arn = local.task_execution_role_arn
+
+    app_env          = local.env
+    aws_region       = local.region_vars.locals.aws_region
+    app_market       = local.region_vars.locals.app_market
+    app_market_label = local.region_vars.locals.app_market_label
+    tip_enabled      = local.region_vars.locals.tip_enabled
+
+    ecs_cluster_path = "../ecs-cluster"
+    vpc_path         = "../vpc"
+    sg_tiers_path    = "../sg-tiers"
+    alb_path         = "../alb"
   }
 }
