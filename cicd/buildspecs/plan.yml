@@ -1,0 +1,19 @@
+version: 0.2
+
+env:
+  shell: bash
+
+phases:
+  build:
+    commands:
+      - bash cicd/scripts/ci.sh plan
+
+artifacts:
+  files:
+    - ".tg-out/**/*"
+
+cache:
+  paths:
+    - "/root/.local/share/mise/**/*"
+    - "/root/.cache/mise/**/*"
+    - "/root/.tflint.d/**/*"
