@@ -1,0 +1,4 @@
+misconfigurations:
+  - id: AWS-0104
+    statement: Las tasks necesitan salida a internet (imagen y APIs de AWS) sin NAT ni VPC endpoints.
+    expired_at: 2027-01-14
