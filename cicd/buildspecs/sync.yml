@@ -1,0 +1,24 @@
+version: 0.2
+
+env:
+  shell: bash
+
+phases:
+  build:
+    commands:
+      - |
+        set -euo pipefail
+        if [[ ! "$SOURCE_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ ]]; then
+          echo "SOURCE_REF inválido: '$SOURCE_REF'" >&2
+          exit 1
+        fi
+        git clone --quiet --depth 1 --branch "$SOURCE_REF" "$REPO_URL" src
+        cd src
+        git rev-parse HEAD > SOURCE_SHA
+        printf '%s\n' "$SOURCE_REF" > SOURCE_REF
+        # Con .git: el build de plan lo necesita para el check de drift.
+        zip -qry ../source.zip .
+        aws s3 cp ../source.zip "s3://${ARTIFACTS_BUCKET}/${SOURCE_KEY}" --only-show-errors
+        echo "SOURCE_REF=${SOURCE_REF}"
+        echo "SOURCE_SHA=$(cat SOURCE_SHA)"
+        echo "VersionId=$(aws s3api head-object --bucket "$ARTIFACTS_BUCKET" --key "$SOURCE_KEY" --query VersionId --output text)"
