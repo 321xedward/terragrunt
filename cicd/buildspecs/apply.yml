@@ -7,9 +7,3 @@ phases:
   build:
     commands:
       - bash cicd/scripts/ci.sh apply
-
-cache:
-  paths:
-    - "/root/.local/share/mise/**/*"
-    - "/root/.cache/mise/**/*"
-    - "/root/.tflint.d/**/*"

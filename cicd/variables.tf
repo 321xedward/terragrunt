@@ -22,12 +22,6 @@ variable "source_key" {
   default     = "sources/terragrunt-lab/source.zip"
 }
 
-variable "cache_prefix" {
-  description = "Prefijo de la caché S3 de CodeBuild dentro del bucket de artefactos."
-  type        = string
-  default     = "cache/terragrunt-lab"
-}
-
 variable "repo_url" {
   description = "URL HTTPS del repositorio público que clona el build de sync."
   type        = string

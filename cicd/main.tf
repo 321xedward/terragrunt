@@ -29,8 +29,9 @@ locals {
 
   # Los buildspecs viajan con el commit sincronizado y se versionan con el código.
   pipeline_projects = {
+    validate  = "Lint de modules/ una vez por ejecución, antes del bootstrap."
     bootstrap = "Crea el bucket de state de us-west-2 (idempotente)."
-    plan      = "Drift, lint, plan, guardia de destroy y escaneo; publica los planes como artefacto."
+    plan      = "Drift, plan, guardia de destroy y escaneo; publica los planes como artefacto."
     apply     = "Aplica los planes guardados del artefacto de plan."
   }
 }
@@ -99,9 +100,10 @@ resource "aws_codebuild_project" "pipeline" {
     buildspec = "cicd/buildspecs/${each.key}.yml"
   }
 
+  # Sin caché: bajarla y subirla tarda más que instalar los tools verificados contra el lock, y
+  # las acciones de distintas regiones se la pisaban.
   cache {
-    type     = "S3"
-    location = "${data.aws_s3_bucket.artifacts.id}/${var.cache_prefix}/${each.key}"
+    type = "NO_CACHE"
   }
 
   environment {

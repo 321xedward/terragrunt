@@ -63,6 +63,23 @@ resource "aws_codepipeline" "this" {
   }
 
   stage {
+    name = "Validate"
+
+    action {
+      name            = "lint"
+      category        = "Build"
+      owner           = "AWS"
+      provider        = "CodeBuild"
+      version         = "1"
+      input_artifacts = ["source"]
+
+      configuration = {
+        ProjectName = aws_codebuild_project.pipeline["validate"].name
+      }
+    }
+  }
+
+  stage {
     name = "Bootstrap"
 
     action {

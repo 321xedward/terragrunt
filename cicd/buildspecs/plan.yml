@@ -11,9 +11,3 @@ phases:
 artifacts:
   files:
     - ".tg-out/**/*"
-
-cache:
-  paths:
-    - "/root/.local/share/mise/**/*"
-    - "/root/.cache/mise/**/*"
-    - "/root/.tflint.d/**/*"

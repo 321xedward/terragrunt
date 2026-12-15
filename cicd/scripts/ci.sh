@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Uso: ci.sh <plan|apply|bootstrap|guard|units|destroy-guard <dir>|scan <dir>>
+# Uso: ci.sh <validate|plan|apply|bootstrap|guard|units|toolchain <tools>|destroy-guard <dir>|scan <dir>>
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -36,9 +36,11 @@ guard_stack() {
   [[ -d "${STACK_DIR}" ]] || die "no existe ${STACK_DIR}"
 }
 
+# Instala solo los tools que pide cada build: menos descargas y menos dependencias externas.
 toolchain() {
+  [[ $# -gt 0 ]] || die "toolchain: faltan los tools"
   : "${MISE_VERSION:?falta MISE_VERSION}" "${MISE_SHA256:?falta MISE_SHA256}"
-  log "mise ${MISE_VERSION}"
+  log "mise ${MISE_VERSION}: $*"
   local tmp
   tmp="$(mktemp -d)"
   curl -fsSL --retry 3 -o "${tmp}/mise.tar.gz" \
@@ -48,14 +50,19 @@ toolchain() {
   install -m 0755 "${tmp}/mise/bin/mise" /usr/local/bin/mise
 
   export MISE_TRUSTED_CONFIG_PATHS="${ROOT}" MISE_LOCKED=1 MISE_YES=1
+  # tflint consulta su última versión en api.github.com al ejecutarse.
+  export TFLINT_DISABLE_VERSION_CHECK=1
   # Cada binario se descarga de la URL del lock y se verifica contra su checksum.
-  (cd "${ROOT}" && mise lock --check && mise install --locked)
-  PATH="$(cd "${ROOT}" && mise bin-paths | paste -sd: -):${PATH}"
+  (cd "${ROOT}" && mise lock --check && mise install --locked "$@")
+  PATH="$(cd "${ROOT}" && mise bin-paths "$@" | paste -sd: -):${PATH}"
   export PATH
-  terraform version
-  terragrunt --version
-  tflint --version
-  trivy --version
+  local t
+  for t in "$@"; do
+    case "${t}" in
+      terraform) terraform version ;;
+      *) "${t}" --version ;;
+    esac
+  done
 }
 
 drift() {
@@ -69,9 +76,10 @@ drift() {
   [[ -z "${untracked}" ]] || die "archivos sin commitear tras stack generate:"$'\n'"${untracked}"
 }
 
+# Sin "tflint --init": consulta api.github.com y la IP compartida de CodeBuild agota su rate limit.
 lint() {
   log "tflint sobre modules/"
-  tflint --init --config "${ROOT}/.tflint.hcl"
+  bash "${ROOT}/cicd/scripts/tflint-plugin.sh"
   (cd "${ROOT}/modules" && tflint --recursive --config "${ROOT}/.tflint.hcl" --minimum-failure-severity=error)
 }
 
@@ -165,6 +173,17 @@ classify_units() {
   done
 }
 
+# saved-plan necesita que toda dependencia tenga state; si no, Terragrunt falla con un error crudo.
+check_saved_plan() {
+  [[ ${#DEFERRED[@]} -eq 0 ]] && return 0
+  local u deployed=false missing=() stack="live/${TG_ENV}/${TG_REGION}"
+  for u in "${UNITS[@]}"; do
+    if [[ "${STATE[${u}]}" == 1 ]]; then deployed=true; else missing+=("${u}"); fi
+  done
+  ${deployed} || die "${stack} no está desplegado: usa TG_LAB_MODE=first-deploy"
+  die "${stack} está desplegado a medias (sin state: ${missing[*]}; las necesitan: ${DEFERRED[*]}): usa TG_LAB_MODE=first-deploy"
+}
+
 positive_filters() {
   local u
   for u in "$@"; do printf -- '--filter\n%s\n' "${u}"; done
@@ -241,9 +260,8 @@ manifest_get() { sed -n "s/^$1=//p" "${PLAN_DIR}/manifest"; }
 
 cmd_plan() {
   guard_stack
-  toolchain
+  toolchain terraform terragrunt trivy
   drift
-  lint
   resolve_units
 
   local sha targets=()
@@ -253,17 +271,16 @@ cmd_plan() {
 
   if [[ "${TG_LAB_MODE}" == "first-deploy" ]]; then
     classify_units
-    local u missing=0
-    for u in "${UNITS[@]}"; do [[ "${STATE[${u}]}" == 1 ]] || missing=$((missing + 1)); done
-    [[ ${missing} -gt 0 ]] || die "todas las units tienen state: usar TG_LAB_MODE=saved-plan"
+    local u stateless=0
+    for u in "${UNITS[@]}"; do [[ "${STATE[${u}]}" == 1 ]] || stateless=$((stateless + 1)); done
+    [[ ${stateless} -gt 0 ]] || die "todas las units tienen state: usar TG_LAB_MODE=saved-plan"
     log "se planean: ${PLANNED[*]:-ninguna}"
     log "se crean en el apply sin plan previo: ${DEFERRED[*]:-ninguna}"
     [[ ${#PLANNED[@]} -gt 0 ]] || die "no hay units planeables"
     mapfile -t targets < <(positive_filters "${PLANNED[@]}")
   else
     classify_units
-    [[ ${#DEFERRED[@]} -eq 0 ]] ||
-      die "dependencias sin state para: ${DEFERRED[*]}; usar TG_LAB_MODE=first-deploy"
+    check_saved_plan
     targets=("${FILTERS[@]}")
   fi
 
@@ -285,7 +302,7 @@ cmd_apply() {
   src="${!src_var:-}"
   [[ -d "${src}/.tg-out/${TG_ENV}/${TG_REGION}" ]] || die "el artefacto ${PLAN_ARTIFACT} no trae los planes"
 
-  toolchain
+  toolchain terraform terragrunt
   drift
   rm -rf "${PLAN_DIR}"
   mkdir -p "$(dirname "${PLAN_DIR}")"
@@ -331,7 +348,7 @@ state_region_short() {
 # Crea el bucket de state de us-west-2. Nunca toca us-east-1.
 cmd_bootstrap() {
   guard_common
-  toolchain
+  toolchain terraform terragrunt
   local env bucket region done_buckets=" "
   for env in dev stage prod; do
     region="$(sed -n 's/^[[:space:]]*aws_region[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${ROOT}/live/${env}/us-west-2/region.hcl")"
@@ -346,10 +363,18 @@ cmd_bootstrap() {
   done
 }
 
+# Lint independiente del ambiente: corre una vez por ejecución, antes del bootstrap.
+cmd_validate() {
+  guard_common
+  toolchain tflint
+  lint
+}
+
 main() {
   local cmd="${1:-}"
   shift || true
   case "${cmd}" in
+    validate) cmd_validate ;;
     plan) cmd_plan ;;
     apply) cmd_apply ;;
     bootstrap) cmd_bootstrap ;;
@@ -364,15 +389,17 @@ main() {
       printf ' %q' "${FILTERS[@]}"
       echo
       classify_units
+      [[ "${TG_LAB_MODE}" != "saved-plan" ]] || check_saved_plan
       echo "planeables: ${PLANNED[*]}"
       echo "diferidas: ${DEFERRED[*]}"
       ;;
+    toolchain) toolchain "$@" ;;
     destroy-guard) destroy_guard "${1:?directorio}" ;;
     scan)
       guard_stack
       scan "${1:?directorio}"
       ;;
-    *) die "uso: ci.sh <plan|apply|bootstrap|guard|units|destroy-guard <dir>|scan <dir>>" ;;
+    *) die "uso: ci.sh <validate|plan|apply|bootstrap|guard|units|toolchain <tools>|destroy-guard <dir>|scan <dir>>" ;;
   esac
 }
 
