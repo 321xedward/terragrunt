@@ -1,10 +1,12 @@
 # Descripciones en ASCII: la API de EC2 rechaza acentos.
 
 locals {
-  alb_ingress = {
-    for pair in setproduct(var.alb_ingress_cidrs_ipv4, var.alb_listener_ports) :
-    "${pair[0]}_${pair[1]}" => { cidr = pair[0], port = pair[1] }
-  }
+  # Claves por puerto e índice, sin el CIDR: cambiar una IP es un update in-place y no un reemplazo.
+  alb_ingress = merge([
+    for port in var.alb_listener_ports : {
+      for i, cidr in var.alb_ingress_cidrs_ipv4 : "${port}-${i}" => { cidr = cidr, port = port, index = i }
+    }
+  ]...)
 }
 
 resource "aws_security_group" "alb" {
@@ -32,7 +34,7 @@ resource "aws_vpc_security_group_ingress_rule" "alb_listeners" {
   for_each = local.alb_ingress
 
   security_group_id = aws_security_group.alb.id
-  description       = "Listener ${each.value.port} from ${each.value.cidr}"
+  description       = "Listener ${each.value.port} from allowed CIDR ${each.value.index}"
   ip_protocol       = "tcp"
   from_port         = each.value.port
   to_port           = each.value.port
@@ -57,11 +59,19 @@ resource "aws_vpc_security_group_ingress_rule" "app_from_alb" {
   referenced_security_group_id = aws_security_group.alb.id
 }
 
-resource "aws_vpc_security_group_egress_rule" "app_all" {
+# Sin NAT ni VPC endpoints, las tareas salen a internet solo por HTTPS (registry de la imagen y APIs de AWS).
+resource "aws_vpc_security_group_egress_rule" "app_https_out" {
   security_group_id = aws_security_group.app.id
-  description       = "All outbound IPv4"
-  ip_protocol       = "-1"
+  description       = "HTTPS outbound IPv4"
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
   cidr_ipv4         = "0.0.0.0/0"
+}
+
+moved {
+  from = aws_vpc_security_group_egress_rule.app_all
+  to   = aws_vpc_security_group_egress_rule.app_https_out
 }
 
 # La capa db no tiene reglas de egress.
