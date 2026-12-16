@@ -4,6 +4,16 @@ include "root" {
 
 terraform {
   source = "tfr:///terraform-aws-modules/ecs/aws//modules/service?version=7.9.0"
+
+  # La imagen la elige la app; el pipeline pasa la que corre (o el último digest de ECR) y nunca un tag.
+  before_hook "require_app_image" {
+    commands = ["plan", "apply"]
+    execute = [
+      "bash", "-c",
+      "[[ \"$1\" =~ $2 ]] || { echo \"TG_LAB_APP_IMAGE inválida: '$1' (se espera $2)\" >&2; exit 1; }",
+      "require_app_image", local.app_image, local.app_image_pattern,
+    ]
+  }
 }
 
 locals {
@@ -17,11 +27,15 @@ locals {
   always_mockable = ["init", "validate", "providers"]
   mockable        = local.allow_plan_mocks ? concat(local.always_mockable, ["plan"]) : local.always_mockable
 
-  # Sin execution role no hay awslogs: la tarea solo puede jalar una imagen pública.
+  # Sin execution role no hay awslogs ni pull de ECR privado: la tarea no arranca hasta tenerlo.
   task_execution_role_arn = try(values.task_execution_role_arn, "")
   logging                 = local.task_execution_role_arn != ""
 
   container_name = "hola"
+
+  account_id        = read_terragrunt_config(find_in_parent_folders("account.hcl")).locals.account_id
+  app_image         = get_env("TG_LAB_APP_IMAGE", "")
+  app_image_pattern = "^${local.account_id}\\.dkr\\.ecr\\.${values.aws_region}\\.amazonaws\\.com/tglab-hola@sha256:[0-9a-f]{64}$"
 }
 
 dependency "ecs_cluster" {
@@ -88,6 +102,12 @@ inputs = {
 
   task_exec_iam_role_arn = local.logging ? local.task_execution_role_arn : null
 
+  # La app registra revisiones fuera de Terraform: track_latest las lee como state y skip_destroy evita
+  # desregistrar la revisión anterior cuando infra registra una nueva.
+  ignore_task_definition_changes = false
+  track_latest                   = true
+  skip_destroy                   = true
+
   launch_type   = "FARGATE"
   cpu           = 256
   memory        = 512
@@ -115,7 +135,7 @@ inputs = {
 
   container_definitions = {
     (local.container_name) = {
-      image     = values.app_image
+      image     = local.app_image
       essential = true
 
       portMappings = [

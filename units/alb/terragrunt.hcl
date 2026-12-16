@@ -23,8 +23,8 @@ dependency "vpc" {
   skip_outputs = local.offline
 
   mock_outputs = {
-    vpc_id         = "vpc-00000000000000000"
-    public_subnets = ["subnet-00000000000000000", "subnet-11111111111111111"]
+    vpc_id          = "vpc-00000000000000000"
+    private_subnets = ["subnet-00000000000000000", "subnet-11111111111111111"]
   }
   mock_outputs_allowed_terraform_commands = local.mockable
   mock_outputs_merge_strategy_with_state  = "no_merge"
@@ -44,9 +44,11 @@ dependency "sg_tiers" {
 inputs = {
   name               = values.name
   load_balancer_type = "application"
-  internal           = false
   vpc_id             = dependency.vpc.outputs.vpc_id
-  subnets            = dependency.vpc.outputs.public_subnets
+
+  # Solo se alcanza desde la VPC; las subredes privadas no tienen ruta a internet.
+  internal = true
+  subnets  = dependency.vpc.outputs.private_subnets
 
   # El SG viene de sg-tiers.
   create_security_group = false
