@@ -28,6 +28,24 @@ variable "repo_url" {
   default     = "https://github.com/321xedward/terragrunt.git"
 }
 
+variable "enable_app_ci" {
+  description = "Crea el proyecto app-ci y su webhook; requiere importar antes la credencial de GitHub."
+  type        = bool
+  default     = false
+}
+
+variable "app_repo_url" {
+  description = "URL HTTPS del repositorio de la app que construye y despliega el proyecto app-ci."
+  type        = string
+  default     = "https://github.com/321xedward/tglab-hola.git"
+}
+
+variable "app_branch" {
+  description = "Rama de la app cuyos push disparan el build y despliegue en dev."
+  type        = string
+  default     = "main"
+}
+
 variable "codebuild_image" {
   description = "Imagen administrada de CodeBuild, con tag de versión exacta."
   type        = string

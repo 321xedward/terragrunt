@@ -10,10 +10,7 @@ locals {
   vpc_cidr = "10.${local.env_vars.locals.cidr_digit}${local.region_vars.locals.cidr_offset}.0.0/16"
 
   units_source = "git::https://github.com/321xedward/terragrunt.git//units"
-  units_ref    = "units/v2.0.0"
-
-  # PLACEHOLDER: reemplazar cuando exista la imagen real.
-  app_image = "public.ecr.aws/PLACEHOLDER/REPLACE-ME:0.0.0"
+  units_ref    = "units/v3.0.0"
 
   # Vacío hasta que exista el task execution role; sin él, la tarea no envía logs.
   task_execution_role_arn = ""
@@ -80,7 +77,6 @@ unit "ecs_service" {
 
   values = {
     name                    = "${local.name_prefix}-hola"
-    app_image               = local.app_image
     app_port                = local.app_port
     task_execution_role_arn = local.task_execution_role_arn
 

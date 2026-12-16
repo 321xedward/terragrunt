@@ -7,6 +7,9 @@ OUT_BASE="${ROOT}/.tg-out"
 SHARED_STATE_BUCKET="iac-state-141226339241-us-east-1-an"
 # Prefijo mínimo de cualquier CIDR de ingress: dos /1 también cubren todo internet.
 MIN_INGRESS_PREFIX=16
+# Contrato con el repo de la app.
+APP_REPOSITORY="tglab-hola"
+APP_CONTAINER="hola"
 
 log() { printf '\n==> %s\n' "$*" >&2; }
 die() {
@@ -26,45 +29,16 @@ guard_common() {
 
 guard_stack() {
   guard_common
-  case "${TG_ENV:-}" in dev | stage | prod) ;; *) die "TG_ENV inválido: '${TG_ENV:-}'" ;; esac
+  case "${TG_ENV:-}" in shared | dev | stage | prod) ;; *) die "TG_ENV inválido: '${TG_ENV:-}'" ;; esac
   case "${TG_REGION:-}" in us-east-1 | us-west-2) ;; *) die "TG_REGION inválido: '${TG_REGION:-}'" ;; esac
   case "${TG_LAB_MODE:-}" in saved-plan | first-deploy) ;; *) die "TG_LAB_MODE inválido: '${TG_LAB_MODE:-}'" ;; esac
   case "${TG_LAB_ALLOW_DESTROY:-}" in true | false) ;; *) die "TG_LAB_ALLOW_DESTROY inválido: '${TG_LAB_ALLOW_DESTROY:-}'" ;; esac
   [[ "${TG_LAB_EXCLUDE:-}" =~ ^(none|[a-z0-9-]+(,[a-z0-9-]+)*)$ ]] ||
     die "TG_LAB_EXCLUDE inválido: '${TG_LAB_EXCLUDE:-}' (none o units separadas por coma)"
-  check_alb_cidrs
 
   STACK_DIR="${ROOT}/live/${TG_ENV}/${TG_REGION}"
   PLAN_DIR="${OUT_BASE}/${TG_ENV}/${TG_REGION}"
   [[ -d "${STACK_DIR}" ]] || die "no existe ${STACK_DIR}"
-}
-
-# "none" (CodePipeline no acepta valores vacíos) o CIDRs IPv4 canónicos, sin repetir y con prefijo acotado.
-check_alb_cidrs() {
-  local raw="${TG_LAB_ALB_ALLOWED_CIDRS:-}" c len addr mask i seen="," list=()
-  local oct='(0|[1-9][0-9]{0,2})'
-  [[ "${raw}" == "none" ]] && return 0
-  [[ -n "${raw}" ]] || die "TG_LAB_ALB_ALLOWED_CIDRS vacío: usar none para dejar el ALB cerrado"
-  IFS=',' read -r -a list <<<"${raw}"
-  [[ "${raw}" != *, ]] || die "TG_LAB_ALB_ALLOWED_CIDRS termina en coma"
-  for c in "${list[@]}"; do
-    [[ "${c}" =~ ^${oct}\.${oct}\.${oct}\.${oct}/(0|[1-9][0-9]?)$ ]] ||
-      die "TG_LAB_ALB_ALLOWED_CIDRS: '${c}' no es un CIDR IPv4 (a.b.c.d/n, sin espacios)"
-    addr=0
-    for i in 1 2 3 4; do
-      ((BASH_REMATCH[i] <= 255)) || die "TG_LAB_ALB_ALLOWED_CIDRS: '${c}' tiene un octeto mayor que 255"
-      addr=$(((addr << 8) | BASH_REMATCH[i]))
-    done
-    len=${BASH_REMATCH[5]}
-    ((len <= 32)) || die "TG_LAB_ALB_ALLOWED_CIDRS: '${c}' tiene un prefijo mayor que /32"
-    ((len >= MIN_INGRESS_PREFIX)) ||
-      die "TG_LAB_ALB_ALLOWED_CIDRS: '${c}' es más amplio que /${MIN_INGRESS_PREFIX}"
-    mask=$(((0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF))
-    (((addr & ~mask & 0xFFFFFFFF) == 0)) ||
-      die "TG_LAB_ALB_ALLOWED_CIDRS: '${c}' no es canónico (bits de host en 1)"
-    [[ "${seen}" != *",${c},"* ]] || die "TG_LAB_ALB_ALLOWED_CIDRS: '${c}' está repetido"
-    seen+="${c},"
-  done
 }
 
 # Instala solo los tools que pide cada build: menos descargas y menos dependencias externas.
@@ -215,32 +189,125 @@ check_saved_plan() {
   die "${stack} está desplegado a medias (sin state: ${missing[*]}; las necesitan: ${DEFERRED[*]}): usa TG_LAB_MODE=first-deploy"
 }
 
+has_unit() {
+  local u
+  for u in "${UNITS[@]}"; do [[ "${u}" == "$1" ]] && return 0; done
+  return 1
+}
+
+account_id() {
+  local f="${ROOT}/live/${TG_ENV}/account.hcl" a
+  a="$(sed -n 's/^[[:space:]]*account_id[[:space:]]*=[[:space:]]*"\([0-9]\{12\}\)".*/\1/p' "${f}")"
+  [[ -n "${a}" ]] || die "sin account_id en ${f}"
+  echo "${a}"
+}
+
+app_repo_uri() { echo "$(account_id).dkr.ecr.${TG_REGION}.amazonaws.com/${APP_REPOSITORY}"; }
+
+# Imagen (por digest) del contenedor de la app en el servicio ACTIVE; no imprime nada si no hay servicio.
+running_app_image() {
+  local short cluster service td image repo digest
+  short="$(state_region_short)"
+  cluster="tglab-${TG_ENV}-${short}-ecs"
+  service="tglab-${TG_ENV}-${short}-hola"
+  if ! td="$(aws ecs describe-services --region "${TG_REGION}" --cluster "${cluster}" --services "${service}" \
+    --query "services[?status=='ACTIVE'].taskDefinition | [0]" --output text 2>&1)"; then
+    [[ "${td}" == *ClusterNotFoundException* ]] && return 0
+    die "no se pudo describir el servicio ${service}: ${td}"
+  fi
+  [[ -n "${td}" && "${td}" != "None" ]] || return 0
+
+  image="$(aws ecs describe-task-definition --region "${TG_REGION}" --task-definition "${td}" \
+    --query "taskDefinition.containerDefinitions[?name=='${APP_CONTAINER}'].image | [0]" --output text)" ||
+    die "no se pudo leer la task definition ${td}"
+  repo="$(app_repo_uri)"
+  if [[ "${image}" == "${repo}@sha256:"* && "${image#"${repo}@"}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "${image}"
+    return 0
+  fi
+  if [[ "${image}" == "${repo}:"* ]]; then
+    digest="$(aws ecr describe-images --region "${TG_REGION}" --repository-name "${APP_REPOSITORY}" \
+      --image-ids "imageTag=${image#"${repo}:"}" --query 'imageDetails[0].imageDigest' --output text)" ||
+      die "no se pudo resolver el digest de ${image}"
+    [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || die "digest inválido para ${image}: '${digest}'"
+    echo "${repo}@${digest}"
+    return 0
+  fi
+  die "imagen en ejecución fuera del contrato en ${service}: '${image}' (se espera ${repo}@sha256:... o ${repo}:<tag>)"
+}
+
+# Último digest subido al repo de la región; falla si no hay repo o no hay imágenes.
+latest_app_image() {
+  local out
+  if ! out="$(aws ecr describe-images --region "${TG_REGION}" --repository-name "${APP_REPOSITORY}" \
+    --filter tagStatus=TAGGED --query 'sort_by(imageDetails, &imagePushedAt)[-1].imageDigest' --output text 2>&1)"; then
+    [[ "${out}" == *RepositoryNotFoundException* ]] &&
+      die "no existe el repo ${APP_REPOSITORY} en ${TG_REGION}: aplica primero el stack shared"
+    die "no se pudo listar ${APP_REPOSITORY} en ${TG_REGION}: ${out}"
+  fi
+  [[ -n "${out}" && "${out}" != "None" ]] ||
+    die "${APP_REPOSITORY} en ${TG_REGION} no tiene imágenes: haz push de una imagen primero"
+  [[ "${out}" =~ ^sha256:[0-9a-f]{64}$ ]] || die "digest inválido en ${APP_REPOSITORY}: '${out}'"
+  echo "$(app_repo_uri)@${out}"
+}
+
+# La imagen es de la app: se planea con la que corre, o con el último digest si el servicio no existe.
+resolve_app_image() {
+  local img
+  img="$(running_app_image)"
+  if [[ -n "${img}" ]]; then
+    log "imagen de la app (la que corre): ${img}"
+  else
+    img="$(latest_app_image)"
+    log "imagen de la app (sin servicio; último digest de ECR): ${img}"
+  fi
+  export TG_LAB_APP_IMAGE="${img}"
+}
+
 positive_filters() {
   local u
   for u in "$@"; do printf -- '--filter\n%s\n' "${u}"; done
 }
 
+# Define PLANS con los tfplan.json del directorio. Si find falla se aborta: una guardia sin planes no debe pasar.
+plan_files() {
+  local out
+  out="$(find "$1" -name tfplan.json | sort)" || die "no se pudieron listar los planes de $1"
+  PLANS=()
+  [[ -z "${out}" ]] || mapfile -t PLANS <<<"${out}"
+}
+
 summary() {
   log "resumen del plan"
   local f
-  while IFS= read -r f; do
+  plan_files "$1"
+  for f in "${PLANS[@]}"; do
     jq -r --arg u "$(basename "$(dirname "${f}")")" '
       [.resource_changes[]?.change.actions] as $a
       | "\($u): create=\([$a[] | select(index("create"))] | length)"
         + " update=\([$a[] | select(. == ["update"])] | length)"
         + " delete=\([$a[] | select(index("delete"))] | length)"' "${f}"
-  done < <(find "$1" -name tfplan.json | sort)
+  done
 }
 
 # Falla si algún plan trae acciones delete (incluye reemplazos) y TG_LAB_ALLOW_DESTROY != true.
+# Excepción: una revisión de task definition con skip_destroy se reemplaza sin desregistrar la anterior.
 destroy_guard() {
-  local dir="$1" f found=""
-  while IFS= read -r f; do
+  local dir="$1" f found="" revisions=""
+  local revision='.type == "aws_ecs_task_definition" and .change.actions == ["create","delete"]
+    and .change.before.skip_destroy == true and .change.after.skip_destroy == true'
+  plan_files "${dir}"
+  for f in "${PLANS[@]}"; do
     found+="$(jq -r --arg u "$(basename "$(dirname "${f}")")" '
-      .resource_changes[]? | select(.change.actions | index("delete"))
+      .resource_changes[]? | select(.change.actions | index("delete")) | select(('"${revision}"') | not)
       | "\($u) | \(.address) | \(.change.actions | join(","))"' "${f}")"
     [[ -z "${found}" || "${found}" == *$'\n' ]] || found+=$'\n'
-  done < <(find "${dir}" -name tfplan.json | sort)
+    revisions+="$(jq -r --arg u "$(basename "$(dirname "${f}")")" '
+      .resource_changes[]? | select('"${revision}"') | "\($u) | \(.address)"' "${f}")"
+    [[ -z "${revisions}" || "${revisions}" == *$'\n' ]] || revisions+=$'\n'
+  done
+  [[ -z "${revisions}" ]] ||
+    printf '\nAVISO: revisiones de task definition reemplazadas (skip_destroy: la anterior no se desregistra)\n%s' "${revisions}" >&2
   [[ -n "${found}" ]] || {
     log "guardia de destroy: sin acciones delete"
     return 0
@@ -254,7 +321,8 @@ destroy_guard() {
 # Falla si algún plan crea o actualiza un ingress (SG o NACL) desde un CIDR más amplio que MIN_INGRESS_PREFIX.
 ingress_policy() {
   local dir="$1" f found=""
-  while IFS= read -r f; do
+  plan_files "${dir}"
+  for f in "${PLANS[@]}"; do
     found+="$(jq -r --arg u "$(basename "$(dirname "${f}")")" --argjson min "${MIN_INGRESS_PREFIX}" '
       def wide: type == "string" and . != "" and ((split("/")[1] // "0") | tonumber) < $min;
       .resource_changes[]? | select(.change.actions | (index("create") or index("update")))
@@ -270,7 +338,7 @@ ingress_policy() {
         else [] end
       | .[] | select(wide) | "\($u) | \($a) | \(.)"' "${f}")"
     [[ -z "${found}" || "${found}" == *$'\n' ]] || found+=$'\n'
-  done < <(find "${dir}" -name tfplan.json | sort)
+  done
   [[ -n "${found}" ]] || {
     log "política de ingress: ningún CIDR más amplio que /${MIN_INGRESS_PREFIX}"
     return 0
@@ -283,12 +351,13 @@ scan() {
   local dir="$1" ignorefile="${ROOT}/trivy/ignore-${TG_ENV}.yaml" f failed=()
   [[ -f "${ignorefile}" ]] || die "no existe ${ignorefile}"
   log "trivy (HIGH,CRITICAL) con $(basename "${ignorefile}")"
-  while IFS= read -r f; do
+  plan_files "${dir}"
+  for f in "${PLANS[@]}"; do
     echo "--- ${f#"${ROOT}/"}" >&2
     trivy config --quiet --skip-check-update --skip-version-check --cache-dir "${TMPDIR:-/tmp}/trivy-cache" \
       --severity HIGH,CRITICAL --exit-code 1 --ignorefile "${ignorefile}" "${f}" ||
       failed+=("$(basename "$(dirname "${f}")")")
-  done < <(find "${dir}" -name tfplan.json | sort)
+  done
   [[ ${#failed[@]} -eq 0 ]] || die "hallazgos HIGH/CRITICAL sin excepción en: ${failed[*]}"
 }
 
@@ -308,7 +377,7 @@ TG_REGION=${TG_REGION}
 TG_LAB_MODE=${TG_LAB_MODE}
 TG_LAB_EXCLUDE=${TG_LAB_EXCLUDE}
 TG_LAB_ALLOW_DESTROY=${TG_LAB_ALLOW_DESTROY}
-TG_LAB_ALB_ALLOWED_CIDRS=${TG_LAB_ALB_ALLOWED_CIDRS}
+TG_LAB_APP_IMAGE=${TG_LAB_APP_IMAGE}
 PLANNED_UNITS=$2
 DEFERRED_UNITS=$3
 EOF
@@ -344,6 +413,9 @@ cmd_plan() {
     targets=("${FILTERS[@]}")
   fi
 
+  export TG_LAB_APP_IMAGE=none
+  if has_unit ecs-service; then resolve_app_image; fi
+
   log "terragrunt plan"
   terragrunt run --all --working-dir "${STACK_DIR}" "${targets[@]}" \
     --out-dir "${PLAN_DIR}" --json-out-dir "${PLAN_DIR}" -- plan -input=false
@@ -372,9 +444,10 @@ cmd_apply() {
   local sha k
   sha="$(source_sha)"
   [[ "$(manifest_get SOURCE_SHA)" == "${sha}" ]] || die "el plan es de otro commit"
-  for k in TG_ENV TG_REGION TG_LAB_MODE TG_LAB_EXCLUDE TG_LAB_ALLOW_DESTROY TG_LAB_ALB_ALLOWED_CIDRS; do
+  for k in TG_ENV TG_REGION TG_LAB_MODE TG_LAB_EXCLUDE TG_LAB_ALLOW_DESTROY; do
     [[ "$(manifest_get "${k}")" == "${!k}" ]] || die "${k} difiere entre plan y apply"
   done
+  check_app_image
   ingress_policy "${PLAN_DIR}"
   destroy_guard "${PLAN_DIR}"
 
@@ -401,6 +474,19 @@ cmd_apply() {
   mapfile -t targets < <(positive_filters "${deferred[@]}")
   log "terragrunt apply sin plan previo (solo creación): ${deferred[*]}"
   terragrunt run --all --working-dir "${STACK_DIR}" "${targets[@]}" -- apply -input=false -auto-approve
+}
+
+# El apply usa la imagen del plan; si la app desplegó entre plan y apply, ese plan la revertiría.
+check_app_image() {
+  local planned running
+  planned="$(manifest_get TG_LAB_APP_IMAGE)"
+  [[ -n "${planned}" ]] || die "el manifest no trae TG_LAB_APP_IMAGE"
+  export TG_LAB_APP_IMAGE="${planned}"
+  [[ "${planned}" != "none" ]] || return 0
+  running="$(running_app_image)"
+  [[ -z "${running}" || "${running}" == "${planned}" ]] ||
+    die "la imagen en ejecución cambió desde el plan (${planned} -> ${running}): replanear"
+  log "imagen de la app: ${planned}"
 }
 
 state_region_short() {

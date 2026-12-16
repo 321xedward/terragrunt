@@ -1,0 +1,2 @@
+# Sin excepciones: ECR sin KMS (AWS-0033) es LOW y el escaneo solo falla con HIGH/CRITICAL.
+misconfigurations: []

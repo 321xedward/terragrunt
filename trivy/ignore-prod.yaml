@@ -1,4 +1,4 @@
 misconfigurations:
   - id: AWS-0104
-    statement: Egress de app solo tcp/443 a 0.0.0.0/0; las tasks bajan la imagen de ECR Public y llaman a APIs de AWS sin NAT ni VPC endpoints.
+    statement: Egress de app solo tcp/443 a 0.0.0.0/0; las tasks bajan la imagen de ECR privado y llaman a APIs de AWS sin NAT ni VPC endpoints.
     expired_at: 2027-01-14

@@ -15,10 +15,6 @@ locals {
 
   # Comandos que no modifican infraestructura.
   always_mockable = ["init", "validate", "providers"]
-
-  # Las IPs llegan por variable de pipeline (el repo es público); sin ella el ALB queda cerrado.
-  alb_cidrs_raw = get_env("TG_LAB_ALB_ALLOWED_CIDRS", "none")
-  alb_cidrs     = local.alb_cidrs_raw == "none" ? [] : split(",", local.alb_cidrs_raw)
 }
 
 dependency "vpc" {
@@ -26,7 +22,8 @@ dependency "vpc" {
   skip_outputs = local.offline
 
   mock_outputs = {
-    vpc_id = "vpc-00000000000000000"
+    vpc_id         = "vpc-00000000000000000"
+    vpc_cidr_block = "10.0.0.0/16"
   }
   mock_outputs_allowed_terraform_commands = local.allow_plan_mocks ? concat(local.always_mockable, ["plan"]) : local.always_mockable
   mock_outputs_merge_strategy_with_state  = "no_merge"
@@ -38,5 +35,6 @@ inputs = {
   app_port    = values.app_port
   db_port     = values.db_port
 
-  alb_ingress_cidrs_ipv4 = local.alb_cidrs
+  # El ALB es interno: solo entra tráfico desde la propia VPC.
+  alb_ingress_cidrs_ipv4 = [dependency.vpc.outputs.vpc_cidr_block]
 }
