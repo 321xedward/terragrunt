@@ -16,6 +16,16 @@ locals {
   # Comandos que no modifican infraestructura.
   always_mockable = ["init", "validate", "providers"]
   mockable        = local.allow_plan_mocks ? concat(local.always_mockable, ["plan"]) : local.always_mockable
+
+  # La remediación de la organización activa access logs en todo ALB nuevo; se adoptan para no generar drift.
+  # Sin bucket no se pasa el input y el módulo queda en su default.
+  access_logs_bucket = try(values.access_logs_bucket, null)
+  access_logs_inputs = local.access_logs_bucket == null ? {} : {
+    access_logs = {
+      bucket  = local.access_logs_bucket
+      enabled = true
+    }
+  }
 }
 
 dependency "vpc" {
@@ -41,7 +51,7 @@ dependency "sg_tiers" {
   mock_outputs_merge_strategy_with_state  = "no_merge"
 }
 
-inputs = {
+inputs = merge({
   name               = values.name
   load_balancer_type = "application"
   vpc_id             = dependency.vpc.outputs.vpc_id
@@ -86,4 +96,4 @@ inputs = {
       }
     }
   }
-}
+}, local.access_logs_inputs)
