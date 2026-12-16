@@ -1,6 +1,7 @@
 locals {
-  env_vars    = read_terragrunt_config("${get_terragrunt_dir()}/../env.hcl")
-  region_vars = read_terragrunt_config("${get_terragrunt_dir()}/region.hcl")
+  account_vars = read_terragrunt_config("${get_terragrunt_dir()}/../account.hcl")
+  env_vars     = read_terragrunt_config("${get_terragrunt_dir()}/../env.hcl")
+  region_vars  = read_terragrunt_config("${get_terragrunt_dir()}/region.hcl")
 
   env          = local.env_vars.locals.env
   region_short = local.region_vars.locals.region_short
@@ -10,7 +11,7 @@ locals {
   vpc_cidr = "10.${local.env_vars.locals.cidr_digit}${local.region_vars.locals.cidr_offset}.0.0/16"
 
   units_source = "git::https://github.com/321xedward/terragrunt.git//units"
-  units_ref    = "units/v3.1.0"
+  units_ref    = "units/v3.2.0"
 
   app_port = 8080
 }
@@ -59,11 +60,12 @@ unit "alb" {
   no_dot_terragrunt_stack = true
 
   values = {
-    name              = "${local.name_prefix}-alb"
-    target_group_name = "${local.name_prefix}-hola"
-    app_port          = local.app_port
-    vpc_path          = "../vpc"
-    sg_tiers_path     = "../sg-tiers"
+    name               = "${local.name_prefix}-alb"
+    target_group_name  = "${local.name_prefix}-hola"
+    access_logs_bucket = "${local.account_vars.locals.elb_access_logs_bucket_prefix}-${local.region_vars.locals.aws_region}"
+    app_port           = local.app_port
+    vpc_path           = "../vpc"
+    sg_tiers_path      = "../sg-tiers"
   }
 }
 
