@@ -3,7 +3,7 @@ include "root" {
 }
 
 terraform {
-  source = "git::https://github.com/321xedward/terragrunt.git//modules/sg-tiers?ref=modules/sg-tiers/v1.0.0"
+  source = "git::https://github.com/321xedward/terragrunt.git//modules/sg-tiers?ref=modules/sg-tiers/v2.0.0"
 }
 
 locals {
@@ -15,6 +15,10 @@ locals {
 
   # Comandos que no modifican infraestructura.
   always_mockable = ["init", "validate", "providers"]
+
+  # Las IPs llegan por variable de pipeline (el repo es público); sin ella el ALB queda cerrado.
+  alb_cidrs_raw = get_env("TG_LAB_ALB_ALLOWED_CIDRS", "none")
+  alb_cidrs     = local.alb_cidrs_raw == "none" ? [] : split(",", local.alb_cidrs_raw)
 }
 
 dependency "vpc" {
@@ -33,4 +37,6 @@ inputs = {
   vpc_id      = dependency.vpc.outputs.vpc_id
   app_port    = values.app_port
   db_port     = values.db_port
+
+  alb_ingress_cidrs_ipv4 = local.alb_cidrs
 }

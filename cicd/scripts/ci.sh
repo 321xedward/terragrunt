@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Uso: ci.sh <validate|plan|apply|bootstrap|guard|units|toolchain <tools>|destroy-guard <dir>|scan <dir>>
+# Uso: ci.sh <validate|plan|apply|bootstrap|guard|units|toolchain <tools>|destroy-guard <dir>|ingress-policy <dir>|scan <dir>>
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_BASE="${ROOT}/.tg-out"
 SHARED_STATE_BUCKET="iac-state-141226339241-us-east-1-an"
+# Prefijo mínimo de cualquier CIDR de ingress: dos /1 también cubren todo internet.
+MIN_INGRESS_PREFIX=16
 
 log() { printf '\n==> %s\n' "$*" >&2; }
 die() {
@@ -30,10 +32,39 @@ guard_stack() {
   case "${TG_LAB_ALLOW_DESTROY:-}" in true | false) ;; *) die "TG_LAB_ALLOW_DESTROY inválido: '${TG_LAB_ALLOW_DESTROY:-}'" ;; esac
   [[ "${TG_LAB_EXCLUDE:-}" =~ ^(none|[a-z0-9-]+(,[a-z0-9-]+)*)$ ]] ||
     die "TG_LAB_EXCLUDE inválido: '${TG_LAB_EXCLUDE:-}' (none o units separadas por coma)"
+  check_alb_cidrs
 
   STACK_DIR="${ROOT}/live/${TG_ENV}/${TG_REGION}"
   PLAN_DIR="${OUT_BASE}/${TG_ENV}/${TG_REGION}"
   [[ -d "${STACK_DIR}" ]] || die "no existe ${STACK_DIR}"
+}
+
+# "none" (CodePipeline no acepta valores vacíos) o CIDRs IPv4 canónicos, sin repetir y con prefijo acotado.
+check_alb_cidrs() {
+  local raw="${TG_LAB_ALB_ALLOWED_CIDRS:-}" c len addr mask i seen="," list=()
+  local oct='(0|[1-9][0-9]{0,2})'
+  [[ "${raw}" == "none" ]] && return 0
+  [[ -n "${raw}" ]] || die "TG_LAB_ALB_ALLOWED_CIDRS vacío: usar none para dejar el ALB cerrado"
+  IFS=',' read -r -a list <<<"${raw}"
+  [[ "${raw}" != *, ]] || die "TG_LAB_ALB_ALLOWED_CIDRS termina en coma"
+  for c in "${list[@]}"; do
+    [[ "${c}" =~ ^${oct}\.${oct}\.${oct}\.${oct}/(0|[1-9][0-9]?)$ ]] ||
+      die "TG_LAB_ALB_ALLOWED_CIDRS: '${c}' no es un CIDR IPv4 (a.b.c.d/n, sin espacios)"
+    addr=0
+    for i in 1 2 3 4; do
+      ((BASH_REMATCH[i] <= 255)) || die "TG_LAB_ALB_ALLOWED_CIDRS: '${c}' tiene un octeto mayor que 255"
+      addr=$(((addr << 8) | BASH_REMATCH[i]))
+    done
+    len=${BASH_REMATCH[5]}
+    ((len <= 32)) || die "TG_LAB_ALB_ALLOWED_CIDRS: '${c}' tiene un prefijo mayor que /32"
+    ((len >= MIN_INGRESS_PREFIX)) ||
+      die "TG_LAB_ALB_ALLOWED_CIDRS: '${c}' es más amplio que /${MIN_INGRESS_PREFIX}"
+    mask=$(((0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF))
+    (((addr & ~mask & 0xFFFFFFFF) == 0)) ||
+      die "TG_LAB_ALB_ALLOWED_CIDRS: '${c}' no es canónico (bits de host en 1)"
+    [[ "${seen}" != *",${c},"* ]] || die "TG_LAB_ALB_ALLOWED_CIDRS: '${c}' está repetido"
+    seen+="${c},"
+  done
 }
 
 # Instala solo los tools que pide cada build: menos descargas y menos dependencias externas.
@@ -220,6 +251,34 @@ destroy_guard() {
   log "AVISO: acciones delete permitidas por TG_LAB_ALLOW_DESTROY=true"
 }
 
+# Falla si algún plan crea o actualiza un ingress (SG o NACL) desde un CIDR más amplio que MIN_INGRESS_PREFIX.
+ingress_policy() {
+  local dir="$1" f found=""
+  while IFS= read -r f; do
+    found+="$(jq -r --arg u "$(basename "$(dirname "${f}")")" --argjson min "${MIN_INGRESS_PREFIX}" '
+      def wide: type == "string" and . != "" and ((split("/")[1] // "0") | tonumber) < $min;
+      .resource_changes[]? | select(.change.actions | (index("create") or index("update")))
+      | .type as $t | .address as $a | (.change.after // {}) as $x
+      | if $t == "aws_vpc_security_group_ingress_rule" then [$x.cidr_ipv4, $x.cidr_ipv6]
+        elif $t == "aws_security_group_rule" and $x.type == "ingress" then ($x.cidr_blocks // []) + ($x.ipv6_cidr_blocks // [])
+        elif $t == "aws_security_group" or $t == "aws_default_security_group" then
+          [($x.ingress // [])[] | (.cidr_blocks // [])[], (.ipv6_cidr_blocks // [])[]]
+        elif $t == "aws_network_acl_rule" and ($x.egress | not) and $x.rule_action == "allow" then
+          [$x.cidr_block, $x.ipv6_cidr_block]
+        elif $t == "aws_network_acl" or $t == "aws_default_network_acl" then
+          [($x.ingress // [])[] | select(.action == "allow") | .cidr_block, .ipv6_cidr_block]
+        else [] end
+      | .[] | select(wide) | "\($u) | \($a) | \(.)"' "${f}")"
+    [[ -z "${found}" || "${found}" == *$'\n' ]] || found+=$'\n'
+  done < <(find "${dir}" -name tfplan.json | sort)
+  [[ -n "${found}" ]] || {
+    log "política de ingress: ningún CIDR más amplio que /${MIN_INGRESS_PREFIX}"
+    return 0
+  }
+  printf '\nunit | address | cidr\n%s' "${found}" >&2
+  die "el plan abre ingress a CIDRs más amplios que /${MIN_INGRESS_PREFIX}"
+}
+
 scan() {
   local dir="$1" ignorefile="${ROOT}/trivy/ignore-${TG_ENV}.yaml" f failed=()
   [[ -f "${ignorefile}" ]] || die "no existe ${ignorefile}"
@@ -249,6 +308,7 @@ TG_REGION=${TG_REGION}
 TG_LAB_MODE=${TG_LAB_MODE}
 TG_LAB_EXCLUDE=${TG_LAB_EXCLUDE}
 TG_LAB_ALLOW_DESTROY=${TG_LAB_ALLOW_DESTROY}
+TG_LAB_ALB_ALLOWED_CIDRS=${TG_LAB_ALB_ALLOWED_CIDRS}
 PLANNED_UNITS=$2
 DEFERRED_UNITS=$3
 EOF
@@ -289,6 +349,7 @@ cmd_plan() {
     --out-dir "${PLAN_DIR}" --json-out-dir "${PLAN_DIR}" -- plan -input=false
 
   summary "${PLAN_DIR}"
+  ingress_policy "${PLAN_DIR}"
   destroy_guard "${PLAN_DIR}"
   scan "${PLAN_DIR}"
   write_manifest "${sha}" "${PLANNED[*]}" "${DEFERRED[*]}"
@@ -311,9 +372,10 @@ cmd_apply() {
   local sha k
   sha="$(source_sha)"
   [[ "$(manifest_get SOURCE_SHA)" == "${sha}" ]] || die "el plan es de otro commit"
-  for k in TG_ENV TG_REGION TG_LAB_MODE TG_LAB_EXCLUDE TG_LAB_ALLOW_DESTROY; do
+  for k in TG_ENV TG_REGION TG_LAB_MODE TG_LAB_EXCLUDE TG_LAB_ALLOW_DESTROY TG_LAB_ALB_ALLOWED_CIDRS; do
     [[ "$(manifest_get "${k}")" == "${!k}" ]] || die "${k} difiere entre plan y apply"
   done
+  ingress_policy "${PLAN_DIR}"
   destroy_guard "${PLAN_DIR}"
 
   local planned deferred targets=()
@@ -395,11 +457,12 @@ main() {
       ;;
     toolchain) toolchain "$@" ;;
     destroy-guard) destroy_guard "${1:?directorio}" ;;
+    ingress-policy) ingress_policy "${1:?directorio}" ;;
     scan)
       guard_stack
       scan "${1:?directorio}"
       ;;
-    *) die "uso: ci.sh <validate|plan|apply|bootstrap|guard|units|toolchain <tools>|destroy-guard <dir>|scan <dir>>" ;;
+    *) die "uso: ci.sh <validate|plan|apply|bootstrap|guard|units|toolchain <tools>|destroy-guard <dir>|ingress-policy <dir>|scan <dir>>" ;;
   esac
 }
 

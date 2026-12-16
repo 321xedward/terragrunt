@@ -3,5 +3,5 @@ misconfigurations:
     statement: ALB internet-facing del servicio hola; el laboratorio no tiene acceso privado ni CDN.
     expired_at: 2027-01-14
   - id: AWS-0104
-    statement: Las tasks necesitan salida a internet (imagen y APIs de AWS) sin NAT ni VPC endpoints.
+    statement: Egress de app solo tcp/443 a 0.0.0.0/0; las tasks bajan la imagen de ECR Public y llaman a APIs de AWS sin NAT ni VPC endpoints.
     expired_at: 2027-01-14

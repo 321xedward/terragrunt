@@ -7,9 +7,10 @@ locals {
   }
 
   pipeline_vars = {
-    TG_LAB_MODE          = "#{variables.TG_LAB_MODE}"
-    TG_LAB_EXCLUDE       = "#{variables.TG_LAB_EXCLUDE}"
-    TG_LAB_ALLOW_DESTROY = "#{variables.TG_LAB_ALLOW_DESTROY}"
+    TG_LAB_MODE              = "#{variables.TG_LAB_MODE}"
+    TG_LAB_EXCLUDE           = "#{variables.TG_LAB_EXCLUDE}"
+    TG_LAB_ALLOW_DESTROY     = "#{variables.TG_LAB_ALLOW_DESTROY}"
+    TG_LAB_ALB_ALLOWED_CIDRS = "#{variables.TG_LAB_ALB_ALLOWED_CIDRS}"
   }
 }
 
@@ -41,6 +42,13 @@ resource "aws_codepipeline" "this" {
     name          = "TG_LAB_ALLOW_DESTROY"
     default_value = "false"
     description   = "true permite planes con acciones delete."
+  }
+
+  # Las IPs no van en el repo (es público); "none" deja el ALB cerrado.
+  variable {
+    name          = "TG_LAB_ALB_ALLOWED_CIDRS"
+    default_value = "none"
+    description   = "none o CIDRs IPv4 separados por coma (prefijo /16 a /32) que llegan al ALB."
   }
 
   stage {
