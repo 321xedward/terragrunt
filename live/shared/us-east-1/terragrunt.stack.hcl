@@ -1,6 +1,6 @@
 locals {
   units_source = "git::https://github.com/321xedward/terragrunt.git//units"
-  units_ref    = "units/v3.0.0"
+  units_ref    = "units/v3.1.0"
 }
 
 unit "ecr" {

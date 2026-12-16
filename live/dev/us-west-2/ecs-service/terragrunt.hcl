@@ -28,8 +28,10 @@ locals {
   mockable        = local.allow_plan_mocks ? concat(local.always_mockable, ["plan"]) : local.always_mockable
 
   # Sin execution role no hay awslogs ni pull de ECR privado: la tarea no arranca hasta tenerlo.
+  # Los locals no ven dependency: aquí solo se decide si hay rol; el ARN se resuelve en inputs.
+  ecs_task_exec_role_path = try(values.ecs_task_exec_role_path, "")
   task_execution_role_arn = try(values.task_execution_role_arn, "")
-  logging                 = local.task_execution_role_arn != ""
+  logging                 = local.ecs_task_exec_role_path != "" || local.task_execution_role_arn != ""
 
   container_name = "hola"
 
@@ -71,6 +73,18 @@ dependency "sg_tiers" {
   mock_outputs_merge_strategy_with_state  = "no_merge"
 }
 
+dependency "ecs_task_exec_role" {
+  config_path  = local.ecs_task_exec_role_path != "" ? local.ecs_task_exec_role_path : "../ecs-task-exec-role"
+  enabled      = local.ecs_task_exec_role_path != ""
+  skip_outputs = local.offline
+
+  mock_outputs = {
+    arn = "arn:aws:iam::000000000000:role/mock"
+  }
+  mock_outputs_allowed_terraform_commands = local.mockable
+  mock_outputs_merge_strategy_with_state  = "no_merge"
+}
+
 dependency "alb" {
   config_path  = values.alb_path
   skip_outputs = local.offline
@@ -100,7 +114,10 @@ inputs = {
   enable_autoscaling             = false
   enable_execute_command         = false
 
-  task_exec_iam_role_arn = local.logging ? local.task_execution_role_arn : null
+  task_exec_iam_role_arn = (
+    local.ecs_task_exec_role_path != "" ? dependency.ecs_task_exec_role.outputs.arn :
+    local.logging ? local.task_execution_role_arn : null
+  )
 
   # La app registra revisiones fuera de Terraform: track_latest las lee como state y skip_destroy evita
   # desregistrar la revisión anterior cuando infra registra una nueva.
