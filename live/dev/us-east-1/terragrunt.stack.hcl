@@ -10,7 +10,7 @@ locals {
   vpc_cidr = "10.${local.env_vars.locals.cidr_digit}${local.region_vars.locals.cidr_offset}.0.0/16"
 
   units_source = "git::https://github.com/321xedward/terragrunt.git//units"
-  units_ref    = "units/v1.1.0"
+  units_ref    = "units/v2.0.0"
 
   # PLACEHOLDER: reemplazar cuando exista la imagen real.
   app_image = "public.ecr.aws/PLACEHOLDER/REPLACE-ME:0.0.0"

@@ -19,4 +19,7 @@ inputs = {
   enable_nat_gateway      = false
   enable_flow_log         = false
   map_public_ip_on_launch = false
+
+  # El NACL default lo gestiona la organización (agrega sus DENY); Terraform solo lo deja de seguir.
+  manage_default_network_acl = false
 }
