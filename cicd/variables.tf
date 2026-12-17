@@ -29,9 +29,9 @@ variable "repo_url" {
 }
 
 variable "enable_app_ci" {
-  description = "Crea el proyecto app-ci y su webhook; requiere importar antes la credencial de GitHub."
+  description = "Crea el proyecto app-ci y su webhook; requiere la credencial de GitHub importada en CodeBuild."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "app_repo_url" {
