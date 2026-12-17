@@ -3,7 +3,7 @@ include "root" {
 }
 
 terraform {
-  source = "git::https://github.com/321xedward/terragrunt.git//modules/sg-tiers?ref=modules/sg-tiers/v2.0.0"
+  source = "git::https://github.com/321xedward/terragrunt.git//modules/sg-tiers?ref=modules/sg-tiers/v2.1.0"
 }
 
 locals {
@@ -15,6 +15,14 @@ locals {
 
   # Comandos que no modifican infraestructura.
   always_mockable = ["init", "validate", "providers"]
+
+  # Opcionales: sin ellos se pasan los defaults del módulo, iguales a v2.0.0.
+  endpoint_inputs = {
+    for k, v in {
+      vpc_endpoints       = try(values.vpc_endpoints, null)
+      app_internet_egress = try(values.app_internet_egress, null)
+    } : k => v if v != null
+  }
 }
 
 dependency "vpc" {
@@ -29,7 +37,7 @@ dependency "vpc" {
   mock_outputs_merge_strategy_with_state  = "no_merge"
 }
 
-inputs = {
+inputs = merge({
   name_prefix = values.name_prefix
   vpc_id      = dependency.vpc.outputs.vpc_id
   app_port    = values.app_port
@@ -37,4 +45,4 @@ inputs = {
 
   # El ALB es interno: solo entra tráfico desde la propia VPC.
   alb_ingress_cidrs_ipv4 = [dependency.vpc.outputs.vpc_cidr_block]
-}
+}, local.endpoint_inputs)

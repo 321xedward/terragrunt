@@ -11,7 +11,7 @@ locals {
   vpc_cidr = "10.${local.env_vars.locals.cidr_digit}${local.region_vars.locals.cidr_offset}.0.0/16"
 
   units_source = "git::https://github.com/321xedward/terragrunt.git//units"
-  units_ref    = "units/v3.2.0"
+  units_ref    = "units/v3.3.0"
 
   app_port = 8080
 }
@@ -41,6 +41,23 @@ unit "sg_tiers" {
     vpc_path    = "../vpc"
     app_port    = local.app_port
     db_port     = 5432
+
+    # Las tareas salen solo por VPC endpoints; sin egress a internet.
+    vpc_endpoints       = true
+    app_internet_egress = false
+  }
+}
+
+unit "vpc_endpoints" {
+  source                  = "${local.units_source}/vpc-endpoints?ref=${local.units_ref}"
+  path                    = "vpc-endpoints"
+  no_dot_terragrunt_stack = true
+
+  values = {
+    name_prefix        = local.name_prefix
+    vpc_path           = "../vpc"
+    sg_tiers_path      = "../sg-tiers"
+    interface_az_count = 1
   }
 }
 
@@ -103,5 +120,8 @@ unit "ecs_service" {
     sg_tiers_path           = "../sg-tiers"
     alb_path                = "../alb"
     ecs_task_exec_role_path = "../ecs-task-exec-role"
+    vpc_endpoints_path      = "../vpc-endpoints"
+
+    private_networking = true
   }
 }

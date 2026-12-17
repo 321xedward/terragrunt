@@ -35,6 +35,10 @@ locals {
 
   container_name = "hola"
 
+  # Con VPC endpoints las tareas van en subredes privadas sin IP pública.
+  private_networking = try(values.private_networking, false)
+  vpc_endpoints_path = try(values.vpc_endpoints_path, "")
+
   account_id        = read_terragrunt_config(find_in_parent_folders("account.hcl")).locals.account_id
   app_image         = get_env("TG_LAB_APP_IMAGE", "")
   app_image_pattern = "^${local.account_id}\\.dkr\\.ecr\\.${values.aws_region}\\.amazonaws\\.com/tglab-hola@sha256:[0-9a-f]{64}$"
@@ -56,7 +60,8 @@ dependency "vpc" {
   skip_outputs = local.offline
 
   mock_outputs = {
-    public_subnets = ["subnet-00000000000000000", "subnet-11111111111111111"]
+    public_subnets  = ["subnet-00000000000000000", "subnet-11111111111111111"]
+    private_subnets = ["subnet-22222222222222222", "subnet-33333333333333333"]
   }
   mock_outputs_allowed_terraform_commands = local.mockable
   mock_outputs_merge_strategy_with_state  = "no_merge"
@@ -80,6 +85,19 @@ dependency "ecs_task_exec_role" {
 
   mock_outputs = {
     arn = "arn:aws:iam::000000000000:role/mock"
+  }
+  mock_outputs_allowed_terraform_commands = local.mockable
+  mock_outputs_merge_strategy_with_state  = "no_merge"
+}
+
+# Solo ordena: los endpoints tienen que existir antes de que la tarea baje la imagen.
+dependency "vpc_endpoints" {
+  config_path  = local.vpc_endpoints_path != "" ? local.vpc_endpoints_path : "../vpc-endpoints"
+  enabled      = local.vpc_endpoints_path != ""
+  skip_outputs = local.offline
+
+  mock_outputs = {
+    endpoints = {}
   }
   mock_outputs_allowed_terraform_commands = local.mockable
   mock_outputs_merge_strategy_with_state  = "no_merge"
@@ -136,11 +154,11 @@ inputs = {
   }
   health_check_grace_period_seconds = 60
 
-  subnet_ids         = dependency.vpc.outputs.public_subnets
+  subnet_ids         = local.private_networking ? dependency.vpc.outputs.private_subnets : dependency.vpc.outputs.public_subnets
   security_group_ids = [dependency.sg_tiers.outputs.app_sg_id]
 
-  # Sin NAT: la IP pública es el único camino para jalar la imagen.
-  assign_public_ip = true
+  # Sin NAT ni endpoints, la IP pública es el único camino para jalar la imagen.
+  assign_public_ip = !local.private_networking
 
   load_balancer = {
     service = {
