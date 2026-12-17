@@ -61,6 +61,8 @@ resource "aws_vpc_security_group_ingress_rule" "app_from_alb" {
 
 # Sin NAT ni VPC endpoints, las tareas salen a internet solo por HTTPS (registry de la imagen y APIs de AWS).
 resource "aws_vpc_security_group_egress_rule" "app_https_out" {
+  count = var.app_internet_egress ? 1 : 0
+
   security_group_id = aws_security_group.app.id
   description       = "HTTPS outbound IPv4"
   ip_protocol       = "tcp"
@@ -72,6 +74,64 @@ resource "aws_vpc_security_group_egress_rule" "app_https_out" {
 moved {
   from = aws_vpc_security_group_egress_rule.app_all
   to   = aws_vpc_security_group_egress_rule.app_https_out
+}
+
+moved {
+  from = aws_vpc_security_group_egress_rule.app_https_out
+  to   = aws_vpc_security_group_egress_rule.app_https_out[0]
+}
+
+data "aws_region" "current" {
+  count = var.vpc_endpoints ? 1 : 0
+}
+
+# Prefix list administrada por AWS para el gateway endpoint de S3 (capas de las imágenes de ECR).
+data "aws_ec2_managed_prefix_list" "s3" {
+  count = var.vpc_endpoints ? 1 : 0
+
+  name = "com.amazonaws.${data.aws_region.current[0].region}.s3"
+}
+
+resource "aws_security_group" "endpoints" {
+  count = var.vpc_endpoints ? 1 : 0
+
+  name        = "${var.name_prefix}-sg-endpoints"
+  description = "VPC interface endpoints - HTTPS only from app tier"
+  vpc_id      = var.vpc_id
+  tags        = merge(var.tags, { Name = "${var.name_prefix}-sg-endpoints", Tier = "endpoints" })
+}
+
+resource "aws_vpc_security_group_ingress_rule" "endpoints_from_app" {
+  count = var.vpc_endpoints ? 1 : 0
+
+  security_group_id            = aws_security_group.endpoints[0].id
+  description                  = "HTTPS from app tier"
+  ip_protocol                  = "tcp"
+  from_port                    = 443
+  to_port                      = 443
+  referenced_security_group_id = aws_security_group.app.id
+}
+
+resource "aws_vpc_security_group_egress_rule" "app_to_endpoints" {
+  count = var.vpc_endpoints ? 1 : 0
+
+  security_group_id            = aws_security_group.app.id
+  description                  = "HTTPS to VPC interface endpoints"
+  ip_protocol                  = "tcp"
+  from_port                    = 443
+  to_port                      = 443
+  referenced_security_group_id = aws_security_group.endpoints[0].id
+}
+
+resource "aws_vpc_security_group_egress_rule" "app_to_s3" {
+  count = var.vpc_endpoints ? 1 : 0
+
+  security_group_id = aws_security_group.app.id
+  description       = "HTTPS to S3 gateway endpoint"
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+  prefix_list_id    = data.aws_ec2_managed_prefix_list.s3[0].id
 }
 
 # La capa db no tiene reglas de egress.

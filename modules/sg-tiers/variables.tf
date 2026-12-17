@@ -88,6 +88,23 @@ variable "db_port" {
   }
 }
 
+variable "vpc_endpoints" {
+  description = "Crea el SG de los VPC endpoints y el egress HTTPS de app hacia ellos y hacia la prefix list de S3."
+  type        = bool
+  default     = false
+}
+
+variable "app_internet_egress" {
+  description = "Mantiene el egress HTTPS de app hacia 0.0.0.0/0; con VPC endpoints ya no hace falta."
+  type        = bool
+  default     = true
+
+  validation {
+    condition     = var.app_internet_egress || var.vpc_endpoints
+    error_message = "Sin app_internet_egress ni vpc_endpoints la capa app no tiene salida HTTPS: no podría bajar la imagen."
+  }
+}
+
 variable "tags" {
   description = "Tags adicionales para los security groups (los comunes vienen de default_tags del provider)."
   type        = map(string)
