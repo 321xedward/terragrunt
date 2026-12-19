@@ -146,6 +146,9 @@ Pipeline variables:
   - it creates the rest at apply time without a prior plan;
   - it refuses any of those units that already has state.
 
+  An environment whose units all have state is planned as in `saved-plan`, so one `first-deploy` run can go
+  through `shared` and reach the environment being deployed.
+
   A unit whose state holds no managed resources counts as not deployed, so an environment that was destroyed goes
   back through `first-deploy`.
 

@@ -570,17 +570,18 @@ cmd_plan() {
   rm -rf "${PLAN_DIR}"
   mkdir -p "${PLAN_DIR}"
 
-  if [[ "${TG_LAB_MODE}" == "first-deploy" ]]; then
-    classify_units
-    local u stateless=0
-    for u in "${UNITS[@]}"; do [[ "${STATE[${u}]}" == 1 ]] || stateless=$((stateless + 1)); done
-    [[ ${stateless} -gt 0 ]] || die "todas las units tienen state: usar TG_LAB_MODE=saved-plan"
+  classify_units
+  local u stateless=0
+  for u in "${UNITS[@]}"; do [[ "${STATE[${u}]}" == 1 ]] || stateless=$((stateless + 1)); done
+
+  # Una ejecución first-deploy recorre todos los ambientes; los ya desplegados se planean como saved-plan.
+  if [[ "${TG_LAB_MODE}" == "first-deploy" && ${stateless} -gt 0 ]]; then
     log "se planean: ${PLANNED[*]:-ninguna}"
     log "se crean en el apply sin plan previo: ${DEFERRED[*]:-ninguna}"
     [[ ${#PLANNED[@]} -gt 0 ]] || die "no hay units planeables"
     mapfile -t targets < <(positive_filters "${PLANNED[@]}")
   else
-    classify_units
+    [[ "${TG_LAB_MODE}" == "saved-plan" ]] || log "ambiente ya desplegado: plan normal"
     check_saved_plan
     targets=("${FILTERS[@]}")
   fi
