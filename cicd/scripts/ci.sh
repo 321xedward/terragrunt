@@ -43,9 +43,23 @@ guard_stack() {
     [[ "${TG_LAB_EXCLUDE}" == "none" ]] || die "TG_LAB_MODE=destroy exige TG_LAB_EXCLUDE=none"
   fi
 
-  STACK_DIR="${ROOT}/live/${TG_ENV}/${TG_REGION}"
+  # dev, stage y prod: un stack por ambiente con un stack anidado por región, generado en cada build.
+  # shared: carpeta por región con las units generadas commiteadas.
+  ENV_DIR="${ROOT}/live/${TG_ENV}"
+  STACK_LABEL="${TG_ENV}/${TG_REGION}"
   PLAN_DIR="${OUT_BASE}/${TG_ENV}/${TG_REGION}"
-  [[ -d "${STACK_DIR}" ]] || die "no existe ${STACK_DIR}"
+  if [[ -f "${ENV_DIR}/terragrunt.stack.hcl" ]]; then
+    NESTED=true
+    STACK_DIR="${ENV_DIR}/.terragrunt-stack/${TG_REGION}"
+  else
+    NESTED=false
+    STACK_DIR="${ENV_DIR}/${TG_REGION}"
+    [[ -d "${STACK_DIR}" ]] || die "no existe ${STACK_DIR}"
+  fi
+}
+
+require_stack_dir() {
+  [[ -d "${STACK_DIR}" ]] || die "no existe ${STACK_DIR#"${ROOT}/"}: falta terragrunt stack generate"
 }
 
 # Instala solo los tools que pide cada build: menos descargas y menos dependencias externas.
@@ -77,15 +91,73 @@ toolchain() {
   done
 }
 
-drift() {
-  log "drift de las units generadas en live/${TG_ENV}/${TG_REGION}"
+# Genera el stack de la región y lo verifica. En dev, stage y prod lo generado no se versiona: se exige que
+# generar no toque nada versionado y que todo venga de versiones exactas. Deja STACK_DIGEST para que el
+# apply compruebe que regeneró exactamente lo que se planeó (un tag movido cambiaría el contenido).
+generate_stack() {
   [[ -d "${ROOT}/.git" ]] || die "el artefacto fuente no trae .git"
   git -C "${ROOT}" config core.fileMode false
-  terragrunt stack generate --working-dir "${STACK_DIR}"
-  git -C "${ROOT}" diff --exit-code -- live/ || die "las units generadas difieren de las commiteadas"
-  local untracked
-  untracked="$(git -C "${ROOT}" status --porcelain -- live/)"
-  [[ -z "${untracked}" ]] || die "archivos sin commitear tras stack generate:"$'\n'"${untracked}"
+  local dirty
+  if ${NESTED}; then
+    dirty="$(git -C "${ROOT}" status --porcelain -- live/ stacks/ units/)"
+    [[ -z "${dirty}" ]] || die "cambios sin commitear antes de stack generate:"$'\n'"${dirty}"
+    check_catalog_ref
+    log "stack generate de live/${TG_ENV}"
+    rm -rf "${ENV_DIR}/.terragrunt-stack"
+    terragrunt stack generate --working-dir "${ENV_DIR}"
+    dirty="$(git -C "${ROOT}" status --porcelain -- live/ stacks/ units/)"
+    [[ -z "${dirty}" ]] || die "stack generate tocó archivos versionados:"$'\n'"${dirty}"
+    require_stack_dir
+    check_generated
+  else
+    log "drift de las units generadas en live/${TG_ENV}/${TG_REGION}"
+    terragrunt stack generate --working-dir "${STACK_DIR}"
+    git -C "${ROOT}" diff --exit-code -- live/ || die "las units generadas difieren de las commiteadas"
+    dirty="$(git -C "${ROOT}" status --porcelain -- live/)"
+    [[ -z "${dirty}" ]] || die "archivos sin commitear tras stack generate:"$'\n'"${dirty}"
+  fi
+  STACK_DIGEST="$(stack_digest)"
+  log "huella del stack generado: ${STACK_DIGEST}"
+  # Los run --all posteriores usan lo ya verificado, sin regenerar.
+  export TG_NO_STACK_GENERATE=true
+}
+
+# El stack del ambiente fija un solo tag del catálogo para la plantilla y para sus units.
+check_catalog_ref() {
+  local f="${ENV_DIR}/terragrunt.stack.hcl" ref
+  ref="$(sed -n 's/^[[:space:]]*catalog_ref[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${f}")"
+  [[ "${ref}" =~ ^units/v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+    die "catalog_ref de live/${TG_ENV}/terragrunt.stack.hcl debe ser un tag units/vX.Y.Z exacto (vale '${ref}')"
+  CATALOG_REF="${ref}"
+  log "catálogo: ${CATALOG_REF}"
+}
+
+# Cada unit generada trae su lock file y un source fijado a un tag o a una versión exacta.
+check_generated() {
+  local u src bad="" values_ref
+  values_ref="$(sed -n 's/^[[:space:]]*catalog_ref[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${STACK_DIR}/terragrunt.values.hcl")"
+  [[ "${values_ref}" == "${CATALOG_REF}" ]] ||
+    bad+="${STACK_LABEL}: catalog_ref de los values '${values_ref}' distinto de '${CATALOG_REF}'"$'\n'
+  log "units generadas en ${STACK_LABEL} (unit | source)"
+  for u in "${STACK_DIR}"/*/; do
+    u="${u%/}"
+    [[ -f "${u}/terragrunt.hcl" ]] || continue
+    [[ -f "${u}/.terraform.lock.hcl" ]] || bad+="$(basename "${u}"): sin .terraform.lock.hcl"$'\n'
+    src="$(sed -n 's/^[[:space:]]*source[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${u}/terragrunt.hcl")"
+    printf '%s | %s\n' "$(basename "${u}")" "${src}" >&2
+    if [[ ! "${src}" =~ ^tfr:///[a-z0-9/_-]+\?version=[0-9]+\.[0-9]+\.[0-9]+$ &&
+      ! "${src}" =~ ^git::https://github\.com/321xedward/terragrunt\.git//[a-z0-9/_-]+\?ref=(units|modules/[a-z0-9-]+)/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      bad+="$(basename "${u}"): source sin versión exacta: '${src}'"$'\n'
+    fi
+  done
+  [[ -z "${bad}" ]] || die "stack generado inválido:"$'\n'"${bad}"
+}
+
+# Hash de los archivos del stack generado (sin cachés ni manifests de Terragrunt).
+stack_digest() {
+  (cd "${STACK_DIR}" &&
+    find . -type f ! -path '*/.terragrunt-cache/*' ! -name .terragrunt-stack-manifest -print0 |
+    LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
 }
 
 # Sin "tflint --init": consulta api.github.com y la IP compartida de CodeBuild agota su rate limit.
@@ -101,17 +173,20 @@ unit_graph() {
     jq -r '.[] | select(.type == "unit") | "\(.path) \((.dependencies // []) | if length == 0 then "-" else join(",") end)"'
 }
 
+# Bucket de state de la región: el mismo valor que reciben las units (values del stack generado,
+# o region.hcl en shared).
 state_bucket() {
-  local f="${ROOT}/live/$1/$2/region.hcl" b
-  b="$(sed -n 's/^[[:space:]]*state_bucket[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${f}")"
-  [[ -n "${b}" ]] || die "sin state_bucket en ${f}"
+  local f b
+  if ${NESTED}; then f="${STACK_DIR}/terragrunt.values.hcl"; else f="${STACK_DIR}/region.hcl"; fi
+  b="$(sed -n 's/^[[:space:]]*state_bucket[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${f}" 2>/dev/null)"
+  [[ -n "${b}" ]] || die "sin state_bucket en ${f#"${ROOT}/"}"
   echo "${b}"
 }
 
 # Recursos gestionados en el state de la unit; 0 si no hay state.
 state_resources() {
   local unit="$1" bucket key tmp err n
-  bucket="$(state_bucket "${TG_ENV}" "${TG_REGION}")"
+  bucket="$(state_bucket)" || exit 1
   key="terragrunt-lab/${TG_ENV}/${TG_REGION}/${unit}/terraform.tfstate"
   tmp="$(mktemp)"
   if ! err="$(aws s3api get-object --bucket "${bucket}" --key "${key}" --region "${TG_REGION}" "${tmp}" 2>&1 >/dev/null)"; then
@@ -162,7 +237,7 @@ resolve_units() {
     if [[ -n "${DEPS[${e}]+x}" ]]; then
       FILTERS+=(--filter "!${e}")
     else
-      echo "AVISO: la unit '${e}' no existe en live/${TG_ENV}/${TG_REGION}; se ignora" >&2
+      echo "AVISO: la unit '${e}' no existe en ${STACK_LABEL}; se ignora" >&2
     fi
   done
   for unit in "${kept[@]}"; do
@@ -205,7 +280,7 @@ classify_units() {
 # saved-plan necesita que toda dependencia tenga state; si no, Terragrunt falla con un error crudo.
 check_saved_plan() {
   [[ ${#DEFERRED[@]} -eq 0 ]] && return 0
-  local u deployed=false missing=() stack="live/${TG_ENV}/${TG_REGION}"
+  local u deployed=false missing=() stack="${STACK_LABEL}"
   for u in "${UNITS[@]}"; do
     if [[ "${STATE[${u}]}" == 1 ]]; then deployed=true; else missing+=("${u}"); fi
   done
@@ -472,6 +547,7 @@ PLANNED_UNITS=$2
 DEFERRED_UNITS=$3
 DESTROY_ORDER=${4:-}
 SKIPPED=${5:-}
+STACK_DIGEST=${STACK_DIGEST:-}
 EOF
   log "manifest"
   cat "${PLAN_DIR}/manifest" >&2
@@ -486,7 +562,7 @@ cmd_plan() {
     return
   fi
   toolchain terraform terragrunt trivy
-  drift
+  generate_stack
   resolve_units
 
   local sha targets=()
@@ -539,7 +615,7 @@ plan_destroy() {
   fi
 
   toolchain terraform terragrunt
-  drift
+  generate_stack
   resolve_units
   sha="$(source_sha)"
 
@@ -568,7 +644,7 @@ plan_destroy() {
   done
 
   if [[ ${#PLANNED[@]} -eq 0 ]]; then
-    log "live/${TG_ENV}/${TG_REGION}: nada que destruir"
+    log "${STACK_LABEL}: nada que destruir"
     write_manifest "${sha}" "" ""
     return 0
   fi
@@ -600,6 +676,8 @@ load_plans() {
   for k in TG_ENV TG_REGION TG_LAB_MODE TG_LAB_EXCLUDE TG_LAB_ALLOW_DESTROY; do
     [[ "$(manifest_get "${k}")" == "${!k}" ]] || die "${k} difiere entre plan y apply"
   done
+  [[ "$(manifest_get STACK_DIGEST)" == "${STACK_DIGEST:-}" ]] ||
+    die "el stack generado difiere del planeado ($(manifest_get STACK_DIGEST) -> ${STACK_DIGEST:-}): replanear"
 }
 
 # Terragrunt ordena run --all por la línea de comandos: un apply de planes -destroy guardados correría
@@ -617,7 +695,7 @@ apply_destroy() {
   fi
 
   toolchain terraform terragrunt
-  drift
+  generate_stack
   load_plans "${src}"
   [[ -z "$(manifest_get SKIPPED)" ]] || die "el manifest de ${TG_ENV} viene marcado como omitido"
 
@@ -625,7 +703,7 @@ apply_destroy() {
   plan_files "${PLAN_DIR}"
   if [[ ${#planned[@]} -eq 0 ]]; then
     [[ ${#PLANS[@]} -eq 0 ]] || die "el manifest no planea units pero el artefacto trae planes"
-    log "live/${TG_ENV}/${TG_REGION}: nada que destruir"
+    log "${STACK_LABEL}: nada que destruir"
     return 0
   fi
 
@@ -665,7 +743,7 @@ cmd_apply() {
   fi
 
   toolchain terraform terragrunt
-  drift
+  generate_stack
   load_plans "${src}"
   check_app_image
   ingress_policy "${PLAN_DIR}"
@@ -713,22 +791,24 @@ state_region_short() {
   case "${TG_REGION}" in us-east-1) echo use1 ;; us-west-2) echo usw2 ;; esac
 }
 
-# Crea el bucket de state de us-west-2. Nunca toca us-east-1.
+# Crea el bucket de state de us-west-2. Nunca toca us-east-1. Todos los ambientes comparten ese bucket;
+# se crea desde la unit de shared, la única de us-west-2 que no hay que generar.
 cmd_bootstrap() {
   guard_common
   toolchain terraform terragrunt
-  local env bucket region done_buckets=" "
+  local f="${ROOT}/live/shared/us-west-2/region.hcl" unit="${ROOT}/live/shared/us-west-2/ecr" env region bucket b
+  region="$(sed -n 's/^[[:space:]]*aws_region[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${f}")"
+  [[ "${region}" == "us-west-2" ]] || die "live/shared/us-west-2/region.hcl declara aws_region='${region}'"
+  bucket="$(sed -n 's/^[[:space:]]*state_bucket[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${f}")"
+  [[ "${bucket}" != "${SHARED_STATE_BUCKET}" ]] || die "bootstrap contra el bucket compartido"
+  [[ "${bucket}" =~ ^iac-poc-tglab-tfstate-[0-9]{12}-us-west-2$ ]] || die "bucket inesperado: '${bucket}'"
   for env in dev stage prod; do
-    region="$(sed -n 's/^[[:space:]]*aws_region[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${ROOT}/live/${env}/us-west-2/region.hcl")"
-    [[ "${region}" == "us-west-2" ]] || die "live/${env}/us-west-2/region.hcl declara aws_region='${region}'"
-    bucket="$(state_bucket "${env}" us-west-2)"
-    [[ "${bucket}" != "${SHARED_STATE_BUCKET}" ]] || die "bootstrap contra el bucket compartido"
-    [[ "${bucket}" =~ ^iac-poc-tglab-tfstate-[0-9]{12}-us-west-2$ ]] || die "bucket inesperado: ${bucket}"
-    [[ "${done_buckets}" != *" ${bucket} "* ]] || continue
-    log "backend bootstrap: ${bucket} (desde live/${env}/us-west-2/vpc)"
-    terragrunt backend bootstrap --working-dir "${ROOT}/live/${env}/us-west-2/vpc"
-    done_buckets+="${bucket} "
+    b="$(sed -n 's/^[[:space:]]*us-west-2[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${ROOT}/live/${env}/account.hcl")"
+    [[ "${b}" == "${bucket}" ]] || die "live/${env}/account.hcl usa '${b}' en us-west-2; se espera ${bucket}"
   done
+  [[ -f "${unit}/terragrunt.hcl" ]] || die "no existe ${unit#"${ROOT}/"}"
+  log "backend bootstrap: ${bucket} (desde live/shared/us-west-2/ecr)"
+  terragrunt backend bootstrap --working-dir "${unit}"
 }
 
 # Lint independiente del ambiente: corre una vez por ejecución, antes del bootstrap.
@@ -752,6 +832,7 @@ main() {
       ;;
     units)
       guard_stack
+      require_stack_dir
       resolve_units
       printf 'filtros:'
       printf ' %q' "${FILTERS[@]}"
