@@ -10,6 +10,8 @@ MIN_INGRESS_PREFIX=16
 # Contrato con el repo de la app.
 APP_REPOSITORY="tglab-hola"
 APP_CONTAINER="hola"
+# Único ambiente que TG_LAB_MODE=destroy destruye; shared conserva el ECR.
+DESTROY_ENV="dev"
 
 log() { printf '\n==> %s\n' "$*" >&2; }
 die() {
@@ -31,10 +33,15 @@ guard_stack() {
   guard_common
   case "${TG_ENV:-}" in shared | dev | stage | prod) ;; *) die "TG_ENV inválido: '${TG_ENV:-}'" ;; esac
   case "${TG_REGION:-}" in us-east-1 | us-west-2) ;; *) die "TG_REGION inválido: '${TG_REGION:-}'" ;; esac
-  case "${TG_LAB_MODE:-}" in saved-plan | first-deploy) ;; *) die "TG_LAB_MODE inválido: '${TG_LAB_MODE:-}'" ;; esac
+  case "${TG_LAB_MODE:-}" in saved-plan | first-deploy | destroy) ;; *) die "TG_LAB_MODE inválido: '${TG_LAB_MODE:-}'" ;; esac
   case "${TG_LAB_ALLOW_DESTROY:-}" in true | false) ;; *) die "TG_LAB_ALLOW_DESTROY inválido: '${TG_LAB_ALLOW_DESTROY:-}'" ;; esac
   [[ "${TG_LAB_EXCLUDE:-}" =~ ^(none|[a-z0-9-]+(,[a-z0-9-]+)*)$ ]] ||
     die "TG_LAB_EXCLUDE inválido: '${TG_LAB_EXCLUDE:-}' (none o units separadas por coma)"
+  if [[ "${TG_LAB_MODE}" == "destroy" ]]; then
+    [[ "${TG_LAB_ALLOW_DESTROY}" == "true" ]] || die "TG_LAB_MODE=destroy exige TG_LAB_ALLOW_DESTROY=true"
+    # Destruir un subconjunto dejaría units con dependencias borradas.
+    [[ "${TG_LAB_EXCLUDE}" == "none" ]] || die "TG_LAB_MODE=destroy exige TG_LAB_EXCLUDE=none"
+  fi
 
   STACK_DIR="${ROOT}/live/${TG_ENV}/${TG_REGION}"
   PLAN_DIR="${OUT_BASE}/${TG_ENV}/${TG_REGION}"
@@ -101,15 +108,32 @@ state_bucket() {
   echo "${b}"
 }
 
-has_state() {
-  local unit="$1" bucket key err
+# Recursos gestionados en el state de la unit; 0 si no hay state.
+state_resources() {
+  local unit="$1" bucket key tmp err n
   bucket="$(state_bucket "${TG_ENV}" "${TG_REGION}")"
   key="terragrunt-lab/${TG_ENV}/${TG_REGION}/${unit}/terraform.tfstate"
-  if err="$(aws s3api head-object --bucket "${bucket}" --key "${key}" --region "${TG_REGION}" 2>&1 >/dev/null)"; then
-    return 0
+  tmp="$(mktemp)"
+  if ! err="$(aws s3api get-object --bucket "${bucket}" --key "${key}" --region "${TG_REGION}" "${tmp}" 2>&1 >/dev/null)"; then
+    rm -f "${tmp}"
+    if [[ "${err}" == *NoSuchKey* || "${err}" == *"Not Found"* || "${err}" == *"404"* ]]; then
+      echo 0
+      return 0
+    fi
+    die "no se pudo leer s3://${bucket}/${key}: ${err}"
   fi
-  [[ "${err}" == *"Not Found"* || "${err}" == *"404"* ]] && return 1
-  die "no se pudo consultar s3://${bucket}/${key}: ${err}"
+  # Un archivo vacío no hace fallar a jq: sin el chequeo numérico contaría como state sin recursos.
+  n="$(jq '[.resources[]? | select(.mode == "managed")] | length' "${tmp}" 2>/dev/null)" || n=""
+  rm -f "${tmp}"
+  [[ "${n}" =~ ^[0-9]+$ ]] || die "state ilegible: s3://${bucket}/${key}"
+  echo "${n}"
+}
+
+# Un state sin recursos (p. ej. tras un destroy) cuenta como no desplegado.
+has_state() {
+  local n
+  n="$(state_resources "$1")" || exit 1
+  [[ "${n}" -gt 0 ]]
 }
 
 # Define UNITS, DEPS[unit] y FILTERS (exclusiones) y valida TG_LAB_EXCLUDE contra el grafo.
@@ -193,6 +217,30 @@ has_unit() {
   local u
   for u in "${UNITS[@]}"; do [[ "${u}" == "$1" ]] && return 0; done
   return 1
+}
+
+# Orden de destroy de las units dadas según DEPS: primero aquellas de las que ninguna otra depende,
+# alfabético dentro de cada nivel. Salida: una línea con las units separadas por espacio.
+destroy_order() {
+  local left=("$@") order=() level next u v d ds blocked
+  while [[ ${#left[@]} -gt 0 ]]; do
+    level=()
+    next=()
+    for u in "${left[@]}"; do
+      blocked=false
+      for v in "${left[@]}"; do
+        [[ "${v}" != "${u}" && "${DEPS[${v}]}" != "-" ]] || continue
+        IFS=',' read -r -a ds <<<"${DEPS[${v}]}"
+        for d in "${ds[@]}"; do [[ "${d}" != "${u}" ]] || blocked=true; done
+      done
+      if ${blocked}; then next+=("${u}"); else level+=("${u}"); fi
+    done
+    [[ ${#level[@]} -gt 0 ]] || die "ciclo de dependencias entre: ${left[*]}"
+    mapfile -t level < <(printf '%s\n' "${level[@]}" | LC_ALL=C sort)
+    order+=("${level[@]}")
+    left=("${next[@]}")
+  done
+  echo "${order[*]}"
 }
 
 account_id() {
@@ -318,6 +366,48 @@ destroy_guard() {
   log "AVISO: acciones delete permitidas por TG_LAB_ALLOW_DESTROY=true"
 }
 
+# Modo destroy: un plan solo puede borrar. Se toleran no-op y lecturas de data sources.
+destroy_only() {
+  local f found=""
+  plan_files "$1"
+  [[ ${#PLANS[@]} -gt 0 ]] || die "no hay planes en $1"
+  for f in "${PLANS[@]}"; do
+    found+="$(jq -r --arg u "$(basename "$(dirname "${f}")")" '
+      .resource_changes[]?
+      | select(.change.actions != ["delete"] and .change.actions != ["no-op"]
+          and (.mode != "data" or .change.actions != ["read"]))
+      | "\($u) | \(.address) | \(.change.actions | join(","))"' "${f}")"
+    [[ -z "${found}" || "${found}" == *$'\n' ]] || found+=$'\n'
+  done
+  [[ -n "${found}" ]] || {
+    log "modo destroy: los planes solo borran"
+    return 0
+  }
+  printf '\nunit | address | actions\n%s' "${found}" >&2
+  die "modo destroy: hay planes con acciones distintas de delete"
+}
+
+# Lista completa de lo que borra cada plan; falla si una unit planeada no borra nada.
+destroy_report() {
+  local f u n total=0
+  plan_files "$1"
+  log "se borra (unit | address | id)"
+  for f in "${PLANS[@]}"; do
+    u="$(basename "$(dirname "${f}")")"
+    jq -r --arg u "${u}" '
+      .resource_changes[]? | select(.change.actions == ["delete"])
+      | (.change.before // {}) as $b
+      | "\($u) | \(.address) | \($b.arn // $b.id // $b.name // "-")"
+        + (if .type == "aws_ecs_task_definition" and $b.skip_destroy == true
+           then " | skip_destroy: sale del state y la revisión queda ACTIVE" else "" end)' "${f}" >&2
+    n="$(jq '[.resource_changes[]? | select(.change.actions == ["delete"])] | length' "${f}")"
+    [[ "${n}" -gt 0 ]] || die "${u}: el plan de destroy no borra nada"
+    echo "${u}: ${n} recursos" >&2
+    total=$((total + n))
+  done
+  log "total: ${total} recursos en ${#PLANS[@]} units"
+}
+
 # Falla si algún plan crea o actualiza un ingress (SG o NACL) desde un CIDR más amplio que MIN_INGRESS_PREFIX.
 ingress_policy() {
   local dir="$1" f found=""
@@ -380,6 +470,8 @@ TG_LAB_ALLOW_DESTROY=${TG_LAB_ALLOW_DESTROY}
 TG_LAB_APP_IMAGE=${TG_LAB_APP_IMAGE}
 PLANNED_UNITS=$2
 DEFERRED_UNITS=$3
+DESTROY_ORDER=${4:-}
+SKIPPED=${5:-}
 EOF
   log "manifest"
   cat "${PLAN_DIR}/manifest" >&2
@@ -389,6 +481,10 @@ manifest_get() { sed -n "s/^$1=//p" "${PLAN_DIR}/manifest"; }
 
 cmd_plan() {
   guard_stack
+  if [[ "${TG_LAB_MODE}" == "destroy" ]]; then
+    plan_destroy
+    return
+  fi
   toolchain terraform terragrunt trivy
   drift
   resolve_units
@@ -427,6 +523,134 @@ cmd_plan() {
   write_manifest "${sha}" "${PLANNED[*]}" "${DEFERRED[*]}"
 }
 
+# Planea el destroy de las units con recursos. Fuera de DESTROY_ENV no hace nada y deja un manifest
+# para que el artefacto no quede vacío y el apply sepa que se omitió.
+plan_destroy() {
+  local sha
+  rm -rf "${PLAN_DIR}"
+  mkdir -p "${PLAN_DIR}"
+  export TG_LAB_APP_IMAGE=none
+
+  if [[ "${TG_ENV}" != "${DESTROY_ENV}" ]]; then
+    sha="$(source_sha)"
+    write_manifest "${sha}" "" "" "" destroy
+    log "${TG_ENV}/${TG_REGION}: omitido en modo destroy"
+    return 0
+  fi
+
+  toolchain terraform terragrunt
+  drift
+  resolve_units
+  sha="$(source_sha)"
+
+  # Las units ya vacías (un destroy anterior que falló a medias) se omiten: sus dependencias
+  # pueden no tener outputs.
+  declare -gA STATE=()
+  PLANNED=()
+  local u d ds n empty=() order targets=()
+  for u in "${UNITS[@]}"; do
+    n="$(state_resources "${u}")" || exit 1
+    if [[ "${n}" -gt 0 ]]; then
+      STATE["${u}"]=1
+      PLANNED+=("${u}")
+    else
+      STATE["${u}"]=0
+      empty+=("${u}")
+    fi
+  done
+  [[ ${#empty[@]} -eq 0 ]] || log "units ya vacías, se omiten: ${empty[*]}"
+  for u in "${PLANNED[@]}"; do
+    [[ "${DEPS[${u}]}" != "-" ]] || continue
+    IFS=',' read -r -a ds <<<"${DEPS[${u}]}"
+    for d in "${ds[@]}"; do
+      [[ "${STATE[${d}]:-0}" == 1 ]] || die "'${u}' tiene recursos pero su dependencia '${d}' está vacía: revisar a mano"
+    done
+  done
+
+  if [[ ${#PLANNED[@]} -eq 0 ]]; then
+    log "live/${TG_ENV}/${TG_REGION}: nada que destruir"
+    write_manifest "${sha}" "" ""
+    return 0
+  fi
+
+  order="$(destroy_order "${PLANNED[@]}")" || exit 1
+  log "orden de destroy: ${order// / -> }"
+  if [[ " ${PLANNED[*]} " == *" ecs-service "* ]]; then resolve_app_image; fi
+
+  mapfile -t targets < <(positive_filters "${PLANNED[@]}")
+  log "terragrunt plan -destroy"
+  terragrunt run --all --working-dir "${STACK_DIR}" "${targets[@]}" \
+    --out-dir "${PLAN_DIR}" --json-out-dir "${PLAN_DIR}" -- plan -destroy -input=false
+
+  summary "${PLAN_DIR}"
+  destroy_only "${PLAN_DIR}"
+  destroy_report "${PLAN_DIR}"
+  destroy_guard "${PLAN_DIR}"
+  write_manifest "${sha}" "${PLANNED[*]}" "" "${order}"
+}
+
+# Copia los planes del artefacto y verifica que sean de este commit y de estas variables.
+load_plans() {
+  local src="$1" sha k
+  rm -rf "${PLAN_DIR}"
+  mkdir -p "$(dirname "${PLAN_DIR}")"
+  cp -R "${src}/.tg-out/${TG_ENV}/${TG_REGION}" "${PLAN_DIR}"
+  sha="$(source_sha)"
+  [[ "$(manifest_get SOURCE_SHA)" == "${sha}" ]] || die "el plan es de otro commit"
+  for k in TG_ENV TG_REGION TG_LAB_MODE TG_LAB_EXCLUDE TG_LAB_ALLOW_DESTROY; do
+    [[ "$(manifest_get "${k}")" == "${!k}" ]] || die "${k} difiere entre plan y apply"
+  done
+}
+
+# Terragrunt ordena run --all por la línea de comandos: un apply de planes -destroy guardados correría
+# en orden directo (vpc primero). Por eso se aplica unit por unit en el orden inverso aprobado.
+apply_destroy() {
+  local src="$1" planned=() ord=() present expected order u f
+
+  if [[ "${TG_ENV}" != "${DESTROY_ENV}" ]]; then
+    load_plans "${src}"
+    [[ "$(manifest_get SKIPPED)" == "destroy" ]] || die "el plan de ${TG_ENV} no se omitió en modo destroy"
+    plan_files "${PLAN_DIR}"
+    [[ ${#PLANS[@]} -eq 0 ]] || die "${TG_ENV} trae planes en modo destroy"
+    log "${TG_ENV}/${TG_REGION}: omitido en modo destroy"
+    return 0
+  fi
+
+  toolchain terraform terragrunt
+  drift
+  load_plans "${src}"
+  [[ -z "$(manifest_get SKIPPED)" ]] || die "el manifest de ${TG_ENV} viene marcado como omitido"
+
+  read -r -a planned <<<"$(manifest_get PLANNED_UNITS)"
+  plan_files "${PLAN_DIR}"
+  if [[ ${#planned[@]} -eq 0 ]]; then
+    [[ ${#PLANS[@]} -eq 0 ]] || die "el manifest no planea units pero el artefacto trae planes"
+    log "live/${TG_ENV}/${TG_REGION}: nada que destruir"
+    return 0
+  fi
+
+  check_app_image
+  destroy_only "${PLAN_DIR}"
+  destroy_guard "${PLAN_DIR}"
+
+  present="$(for f in "${PLANS[@]}"; do basename "$(dirname "${f}")"; done | LC_ALL=C sort | paste -sd' ' -)"
+  expected="$(printf '%s\n' "${planned[@]}" | LC_ALL=C sort | paste -sd' ' -)"
+  [[ "${present}" == "${expected}" ]] || die "planes (${present}) distintos de PLANNED_UNITS (${expected})"
+
+  resolve_units
+  order="$(destroy_order "${planned[@]}")" || exit 1
+  [[ "${order}" == "$(manifest_get DESTROY_ORDER)" ]] ||
+    die "el orden de destroy ($(manifest_get DESTROY_ORDER)) no coincide con el grafo actual (${order})"
+  log "orden de destroy: ${order// / -> }"
+
+  read -r -a ord <<<"${order}"
+  for u in "${ord[@]}"; do
+    [[ -f "${PLAN_DIR}/${u}/tfplan.tfplan" ]] || die "falta el plan guardado de ${u}"
+    log "terragrunt apply del plan de destroy: ${u}"
+    terragrunt run --all --working-dir "${STACK_DIR}" --filter "${u}" --out-dir "${PLAN_DIR}" -- apply -input=false
+  done
+}
+
 cmd_apply() {
   guard_stack
   [[ "${PLAN_ARTIFACT:-}" == "plan_${TG_ENV}_$(state_region_short)" ]] ||
@@ -435,18 +659,14 @@ cmd_apply() {
   src="${!src_var:-}"
   [[ -d "${src}/.tg-out/${TG_ENV}/${TG_REGION}" ]] || die "el artefacto ${PLAN_ARTIFACT} no trae los planes"
 
+  if [[ "${TG_LAB_MODE}" == "destroy" ]]; then
+    apply_destroy "${src}"
+    return
+  fi
+
   toolchain terraform terragrunt
   drift
-  rm -rf "${PLAN_DIR}"
-  mkdir -p "$(dirname "${PLAN_DIR}")"
-  cp -R "${src}/.tg-out/${TG_ENV}/${TG_REGION}" "${PLAN_DIR}"
-
-  local sha k
-  sha="$(source_sha)"
-  [[ "$(manifest_get SOURCE_SHA)" == "${sha}" ]] || die "el plan es de otro commit"
-  for k in TG_ENV TG_REGION TG_LAB_MODE TG_LAB_EXCLUDE TG_LAB_ALLOW_DESTROY; do
-    [[ "$(manifest_get "${k}")" == "${!k}" ]] || die "${k} difiere entre plan y apply"
-  done
+  load_plans "${src}"
   check_app_image
   ingress_policy "${PLAN_DIR}"
   destroy_guard "${PLAN_DIR}"
