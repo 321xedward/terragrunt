@@ -130,6 +130,26 @@ Pipeline variables:
   - it plans the units whose dependencies already have state;
   - it creates the rest at apply time without a prior plan;
   - it refuses any of those units that already has state.
+
+  A unit whose state holds no managed resources counts as not deployed, so an environment that was destroyed goes
+  back through `first-deploy`.
+
+  `destroy` tears down `dev` in both regions and requires `TG_LAB_ALLOW_DESTROY=true` and `TG_LAB_EXCLUDE=none`:
+  - `shared`, `stage` and `prod` finish successfully without touching anything, so the ECR repository is kept;
+  - the plan build runs `plan -destroy` on every unit that still has resources and fails if any plan does
+    something other than delete;
+  - the log lists every resource that will be deleted, with its ID, before the approval;
+  - the apply build applies the saved plans one unit at a time, dependents first (`ecs-service` first, `vpc`
+    last). A single `run --all apply` would not do this: Terragrunt orders saved plans as a normal apply,
+    dependencies first;
+  - units that are already empty are skipped, so a destroy that stopped halfway can be run again;
+  - ECS task definition revisions are left registered (`skip_destroy`).
+
+  Start it with:
+
+      aws codepipeline start-pipeline-execution --region us-east-1 --name iac-poc-tglab \
+        --variables name=TG_LAB_MODE,value=destroy name=TG_LAB_EXCLUDE,value=none \
+                    name=TG_LAB_ALLOW_DESTROY,value=true
 - `TG_LAB_EXCLUDE`: `none` (the default) or a comma-separated list of units to skip. Excluding a unit that a kept
   unit depends on is an error.
 - `TG_LAB_ALLOW_DESTROY`: `false` (the default) or `true`.
