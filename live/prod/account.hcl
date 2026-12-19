@@ -2,4 +2,10 @@
 locals {
   account_id      = "141226339241"
   deploy_role_arn = "" # Vacío: sin assume_role, se usan las credenciales del entorno.
+
+  # El de us-east-1 es compartido: solo se usa el prefijo terragrunt-lab/.
+  state_buckets = {
+    us-east-1 = "iac-state-141226339241-us-east-1-an"
+    us-west-2 = "iac-poc-tglab-tfstate-141226339241-us-west-2"
+  }
 }

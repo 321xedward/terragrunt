@@ -1,4 +1,3 @@
 locals {
-  env        = "dev"
-  cidr_digit = 1
+  env = "dev"
 }

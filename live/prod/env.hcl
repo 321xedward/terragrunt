@@ -1,4 +1,3 @@
 locals {
-  env        = "prod"
-  cidr_digit = 3
+  env = "prod"
 }

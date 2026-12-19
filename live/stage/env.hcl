@@ -1,4 +1,3 @@
 locals {
-  env        = "stage"
-  cidr_digit = 2
+  env = "stage"
 }
